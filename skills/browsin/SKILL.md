@@ -41,7 +41,7 @@ the question is aesthetic** (spacing, colour, alignment, "does it look bad?").
 
 ```bash
 # navigate and diagnose
-browsin check <url|file>         # navigate + problems + network + screenshot, one call
+browsin check <url|file|dir>     # navigate + problems + network + screenshot, one call (a dir is served)
 browsin check <url> --wait '<js>' --fail-on errors --json   # QA gate: exit 2 on problems
 browsin open <url|file> · browsin reload [--hard] · browsin back
 browsin logs [--all]             # what the page logged BETWEEN commands: console, exceptions, 4xx/5xx…
@@ -74,6 +74,11 @@ browsin viewport [1280x800|iphone|ipad|desktop|wide] [--dpr N] [--mobile]
 browsin login [url] [--note "why"]  # visible window, to sign in by hand once;
                                     # with --note, an interstitial explains why first
 browsin status · browsin doctor · browsin gc · browsin down [--fresh|--all]
+
+# web game (WebGL / Three.js)
+browsin serve <dir> [--port N] · serve · serve stop    # no-cache static server; down stops it
+browsin perf [url|dir] [--seconds 5] [--trace [-o f.json]]   # fps, frame times, alloc rate, main thread
+browsin --gpu|--no-gpu|--audio <command>     # launch flags; a browser started otherwise is relaunched
 ```
 
 A selector is **CSS** or **`text=Sign in`** (what the user reads — better than guessing a soup of
@@ -118,6 +123,22 @@ browsin type 'input[name="message"]' 'Hello!'
 browsin key Enter --on 'input[name="message"]' --wait 'document.querySelector(".reply")'
 browsin record stop -o out/flow.gif --width 960
 ```
+
+## Web games
+
+```bash
+browsin check ./game                 # serves the folder over http (ES modules need it) and opens it
+browsin perf --seconds 5             # 4 lines: fps + p50/p95/p99 + frames >25/>50ms with times,
+                                     # heap + alloc MB/s + top allocators, main-thread busy %
+browsin perf --trace                 # + long tasks, GC pauses, top self-time fns; trace file for DevTools
+```
+
+- **GPU is real by default on macOS** (ANGLE Metal, still headless). If `check`/`snapshot`/`perf`
+  say `WebGL on SwiftShader`, numbers and looks are wrong: rerun with `--gpu`. `--no-gpu` is the old
+  software path. Never launch Chrome by hand for this.
+- **Audio is muted** (`--audio` to hear it). **The HTTP cache is off** and `reload` is hard: an edited
+  module shows up on the next load. Do not start your own `python3 -m http.server` — use `serve`.
+- Do not use `perf` frame numbers from a SwiftShader run; `status` shows `flags gpu …`.
 
 ## Real login (a portal that needs an account)
 

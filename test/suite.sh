@@ -164,6 +164,17 @@ t "ação: erro emitido durante a marca sai uma vez" '^#2 #3 $' marks "$(browsin
 # Os blocos seguintes leem a página de teste básica.
 browsin open "$SP/basic.html" >/dev/null 2>&1
 # O servidor sai aqui: um `wait` sem pid mais adiante esperaria por ele para sempre.
+# Cache do HTTP desligado pelo CDP, mesmo com servidor que manda cachear
+# (max-age) um módulo que muda a cada busca — o python -m http.server visto
+# pelo Chrome. BROWSIN_CACHE=1 é o controle: lá o reload reaproveita o módulo.
+VTXT='document.getElementById("root").textContent'
+BROWSIN_CACHE=1 browsin open "$G/cached" --wait "$VTXT" >/dev/null
+CA=$(browsin js "$VTXT"); BROWSIN_CACHE=1 browsin reload --wait "$VTXT" >/dev/null; CB=$(browsin js "$VTXT")
+browsin reload --wait "$VTXT" >/dev/null; CC=$(browsin js "$VTXT")
+t "BROWSIN_CACHE=1 usa o cache (controle)"      "^v[0-9]+ v[0-9]+ same$" bash -c "echo '$CA $CB' \$([ '$CA' = '$CB' ] && echo same)"
+t "cache off por padrão: reload busca de novo"  "^v[0-9]+ v[0-9]+ diff$" bash -c "echo '$CB $CC' \$([ '$CB' != '$CC' ] && echo diff)"
+t "reload diz que ignorou o cache"              '\(cache bypassed\)'    browsin reload
+browsin open $SP/basic.html >/dev/null   # os casos seguintes partem dela
 kill $GATE_PID 2>/dev/null; wait $GATE_PID 2>/dev/null
 
 echo "— entender a tela —"
@@ -346,6 +357,86 @@ browsin record start --name down-cancels >/dev/null
 t "down cancela gravação"   'active recording canceled' browsin down
 t "gravação caiu com down"  'not recording'       browsin record status
 t "status com browser off"  'no browser running' browsin status
+
+echo "— jogo web (serve, cache, gpu, áudio, perf) —"
+# A cor do pixel (0,0) de um PNG, sem biblioteca: na linha 0 todo filtro PNG deixa
+# o primeiro pixel cru, então basta inflar o IDAT e ler os bytes 1..3.
+px00() { node -e 'const b=require("fs").readFileSync(process.argv[1]);let o=8,d=[];while(o<b.length){const n=b.readUInt32BE(o),t=b.toString("ascii",o+4,o+8);if(t==="IDAT")d.push(b.subarray(o+8,o+8+n));o+=12+n}const r=require("zlib").inflateSync(Buffer.concat(d));console.log(`px ${r[1]},${r[2]},${r[3]}`)' "$1"; }
+SRV=$(browsin serve "$SP/game")
+t "serve: sobe e diz a URL"              '^serve http://127\.0\.0\.1:[0-9]+/ ← .*/fixtures/game$' echo "$SRV"
+SURL=$(echo "$SRV" | sed -E 's/^serve ([^ ]+) .*/\1/')
+t "serve: repetido reaproveita"          'already up'                     browsin serve "$SP/game"
+t "serve: sem argumento diz o que serve" "^serve $SURL"                    browsin serve
+browsin open "$SURL" >/dev/null
+t "serve: MIME de jogo e no-store"       'text/javascript.*no-store application/wasm model/gltf-binary' \
+  browsin js "Promise.all(['main.mjs','tiny.wasm','tiny.glb'].map((f, i) => fetch(f).then(r => r.headers.get('content-type').split(';')[0] + (i ? '' : ' ' + r.headers.get('cache-control'))))).then(a => a.join(' '))"
+t "serve: não sai do diretório"          '^403$' curl -s -o /dev/null -w '%{http_code}' --path-as-is "${SURL}..%2fsuite.sh"
+t "serve: range (seek de áudio/vídeo)"   '^206 4$' curl -s -o /dev/null -w '%{http_code} %{size_download}' -H 'Range: bytes=0-3' "${SURL}tiny.wasm"
+# (a listagem: um diretório servido sem index.html)
+mkdir -p "$BROWSIN_DIR/.sem-index/sub" && echo oi > "$BROWSIN_DIR/.sem-index/a.txt"
+LIST_URL=$(browsin serve "$BROWSIN_DIR/.sem-index" | sed -E 's/^serve ([^ ]+) .*/\1/')
+t "serve: troca de pasta mantém a porta" "^$SURL\$"                        echo "$LIST_URL"
+t "serve: pasta sem index lista"         'href="a.txt".*href="sub"'       curl -s "$LIST_URL"
+t "serve: --port inválida"               'port needs a number'            browsin serve "$SP/game" --port abc
+# check <pasta> serve por conta própria; um canvas é o mount de um jogo.
+CHK=$(browsin check "$SP/game" --no-snap 2>&1)
+t "check <pasta> serve por http"         "^check $SURL"                   echo "$CHK"
+t "check <pasta> roda os módulos"        '^title jogo 1,0,0$'             echo "$CHK"
+tnot "canvas conta como mount"           'body renders no text|body still empty' echo "$CHK"
+
+# Módulo editado entre um load e outro: o reload vê o código novo.
+cp -R "$SP/game" "$BROWSIN_DIR/.jogo"
+browsin check "$BROWSIN_DIR/.jogo" --no-snap >/dev/null
+sed -i '' 's/\[1, 0, 0\]/[0, 1, 0]/' "$BROWSIN_DIR/.jogo/lib.mjs" 2>/dev/null || sed -i 's/\[1, 0, 0\]/[0, 1, 0]/' "$BROWSIN_DIR/.jogo/lib.mjs"
+browsin reload >/dev/null
+t "módulo editado aparece no reload"     '^jogo 0,1,0$'                   browsin js 'document.title'
+
+# GPU: --no-gpu é o SwiftShader de antes (e avisa); --gpu é ANGLE Metal no macOS.
+browsin viewport 800x600 >/dev/null
+SW=$(browsin --no-gpu check "$SP/game" --no-snap 2>&1)
+t "--no-gpu: check avisa SwiftShader"    '^warn  WebGL on SwiftShader'     echo "$SW"
+t "--no-gpu: snapshot avisa também"      '^warn  WebGL on SwiftShader'     browsin snapshot
+t "--no-gpu: status mostra"              '^flags gpu off \(SwiftShader\) · audio muted · cache off' browsin status
+browsin snap --clip canvas -o "$BROWSIN_DIR/sw.png" >/dev/null
+t "--no-gpu: screenshot do WebGL"        '^px 255,0,0$'                   px00 "$BROWSIN_DIR/sw.png"
+HW=$(browsin --gpu check "$SP/game" --no-snap 2>&1)
+t "relançar por flag mantém o viewport"   '^view  800x600 @1x'            browsin viewport
+browsin viewport laptop >/dev/null
+if [ "$(uname)" = Darwin ] && ! echo "$HW" | grep -q 'warn  WebGL'; then
+  t "--gpu: relança com ANGLE Metal"     '^flags gpu on \(metal\)'        browsin status
+  tnot "--gpu: sem aviso de SwiftShader" 'SwiftShader'                    echo "$HW"
+  browsin snap --clip canvas -o "$BROWSIN_DIR/hw.png" >/dev/null
+  t "--gpu: screenshot do WebGL"         '^px 255,0,0$'                   px00 "$BROWSIN_DIR/hw.png"
+  t "--gpu: perf vê o renderer"          'gl Metal'                       browsin perf --seconds 1
+else
+  echo "  skip GPU indisponível aqui ($(echo "$HW" | grep -m1 warn))"
+fi
+
+# Áudio mudo por padrão; --audio relança com som, BROWSIN_AUDIO=0 volta ao mudo.
+browsin --audio js 1 >/dev/null
+t "--audio liga o som"                   'audio ON'                       browsin status
+BROWSIN_AUDIO=0 browsin js 1 >/dev/null
+t "BROWSIN_AUDIO=0 volta ao mudo"        'audio muted'                    browsin status
+
+# perf: o fixture trava 70 ms a cada 40 frames com ?jank.
+PERF=$(browsin perf "$SP/game/?jank" --seconds 2 --trace -o "$BROWSIN_DIR/trace.json" 2>&1)
+t "perf: linha de frames"                '^perf  [0-9.]+s · [0-9]+ frames · [0-9.]+ fps · gl ' echo "$PERF"
+t "perf: acha os frames >50ms"           '^frame p50 [0-9.]+ .*>50ms [1-9][0-9]* \([0-9.]+s'      echo "$PERF"
+t "perf: taxa de alocação"               '^heap  [0-9.]+→[0-9.]+ MB .*alloc [0-9.]+ MB/s · gc≈[0-9]+ · top .*main\.mjs' echo "$PERF"
+t "perf: thread principal"               '^main  busy [0-9]+% · script'   echo "$PERF"
+t "perf --trace: long tasks"             '^long  [1-9][0-9]* task\(s\) >50ms · max [0-9]+ms' echo "$PERF"
+t "perf --trace: gc e cpu"               '^cpu   frame main\.mjs:'        echo "$PERF"
+t "perf --trace: arquivo do DevTools"    'traceEvents|^\[' head -c 200 "$BROWSIN_DIR/trace.json"
+t "perf: --seconds inválido"             'between 0 and 120'              browsin perf --seconds 0
+
+# O servidor morre com a sessão: down o para; sem serve.json ele sai sozinho.
+t "down para o servidor"                 'server stopped'                 browsin down
+t "servidor parado não responde"         '^000$' curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$SURL"
+BROWSIN_SERVE_POLL_MS=200 browsin serve "$SP/game" >/dev/null
+SPID=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).pid)' "$BROWSIN_DIR/serve.json")
+rm -f "$BROWSIN_DIR/serve.json"
+for _ in $(seq 1 30); do kill -0 "$SPID" 2>/dev/null || break; sleep 0.1; done
+t "sem serve.json o servidor sai sozinho" '^gone$' bash -c "kill -0 $SPID 2>/dev/null && echo alive || echo gone"
 
 echo "— sessões e concorrência —"
 sess() { local s="$1"; shift; BROWSIN_SESSION="$s" browsin "$@"; }

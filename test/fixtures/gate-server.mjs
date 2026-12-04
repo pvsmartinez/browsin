@@ -119,6 +119,7 @@ const PAGES = {
   '/nomount': '<!doctype html><meta charset=utf-8><title>nomount</title><div id=root></div>',
 };
 
+let modVersion = 0;
 const server = createServer((req, res) => {
   const path = req.url.split('?')[0];
   if (PAGES[path]) { res.writeHead(200, { 'content-type': 'text/html' }); res.end(PAGES[path]); return; }
@@ -141,6 +142,19 @@ const server = createServer((req, res) => {
   if (path === '/slowdoc') { setTimeout(() => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(PAGES['/clean']); }, 300); return; }
   // Headers now, body never: a request that stays in flight.
   if (path === '/api/stream') { res.writeHead(200, { 'content-type': 'text/plain' }); res.write('a'); return; }
+  // A module the server says to cache for an hour, whose body changes on every
+  // fetch — what python -m http.server + an edit look like to Chrome. A cached
+  // reload shows the old number; browsin's default (cache off) a new one.
+  if (path === '/cached') {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<!doctype html><title>cached</title><div id=root></div><script type=module>import n from "/mod.mjs"; document.getElementById("root").textContent = "v" + n;</script>');
+    return;
+  }
+  if (path === '/mod.mjs') {
+    res.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'public, max-age=3600' });
+    res.end(`export default ${++modVersion};`);
+    return;
+  }
   res.writeHead(404, { 'content-type': 'text/plain' });
   res.end('not found');
 });

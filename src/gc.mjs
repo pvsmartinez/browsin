@@ -144,7 +144,7 @@ export const listSessions = () => {
   const flat = existsSync(join(BASE, 'state.json')) || existsSync(join(BASE, 'profile'));
   const RESERVED = new Set(['profile', 'shots', 'downloads', 'record']);
   if (flat) {
-    entry('default', BASE, [...RESERVED, 'state.json'].map((n) => join(BASE, n)));
+    entry('default', BASE, [...RESERVED, 'state.json', 'serve.json'].map((n) => join(BASE, n)));
   }
   let dirs = [];
   try {

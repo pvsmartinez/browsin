@@ -1,12 +1,15 @@
 import { existsSync, statSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
-import { bringToFront, connect, launch, shutdown, shutdownAll, status as browserStatus } from './browser.mjs';
+import { bringToFront, cacheWanted, connect, launch, launchFlags, shutdown, shutdownAll, status as browserStatus } from './browser.mjs';
+import { ensureServe, serveInfo, stopServe } from './serve.mjs';
+import { measurePerf } from './perf.mjs';
+import { glWarning, pageGL } from './webgl.mjs';
 import { SNAPSHOT } from './query.mjs';
 import { HEAVY_TIMEOUT_MS, cdpHttp } from './cdp.mjs';
 import { buildLoginNoteHtml, loginGuideLines } from './login-note.mjs';
 import { gc, listSessions } from './gc.mjs';
 import { afterAction, cancelRecording, startRecording, statusRecording, stopRecording } from './recording.mjs';
-import { readState, writeState, findBinary, SHOTS, DOWNLOADS, PROFILE, BROWSERS, BASE, SESSION, TTL_MIN, MAX_SESSIONS, ensureDirs } from './paths.mjs';
+import { readState, writeState, findBinary, SHOTS, DOWNLOADS, PROFILE, BROWSERS, BASE, ROOT, SESSION, TTL_MIN, MAX_SESSIONS, ensureDirs } from './paths.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -29,6 +32,24 @@ export const resolveTarget = (input) => {
     throw new Error(`no such file: ${input} (cwd ${process.cwd()})`);
   }
   return `https://${input}`;
+};
+
+/**
+ * Navigation targets: a directory is served (`browsin serve`) and opened over
+ * http — a web game's ES modules do not load from file://. Anything else is
+ * `resolveTarget`.
+ */
+const resolveNav = async (input) => {
+  if (input && !/^[a-z]+:/i.test(input)) {
+    // `game/?jank` / `game#level2`: the directory exists, the suffix is the URL's.
+    const [, path, suffix = ''] = /^([^#?]*)([#?].*)?$/.exec(input);
+    const abs = resolvePath(path || '.');
+    if (existsSync(abs) && statSync(abs).isDirectory()) {
+      ensureDirs();
+      return (await ensureServe(ROOT, abs, { ttlMin: TTL_MIN })).url + suffix.replace(/^\//, '');
+    }
+  }
+  return resolveTarget(input);
 };
 
 /**
@@ -346,7 +367,9 @@ const waitForMount = async (cdp, { timeout = 1500 } = {}) => {
       const b = document.body;
       if (b && b.innerText.trim().length) return true;
       const root = document.querySelector('#root, #app, #__next, [data-reactroot]');
-      return !!(root && root.children.length);
+      if (root && root.children.length) return true;
+      // A canvas game has no text to wait for: a sized canvas is its mount.
+      return [...document.querySelectorAll('canvas')].some((c) => c.width > 0 && c.height > 0);
     })()`).catch(() => true); // an eval failure must never block
     if (ready) return true;
     if (Date.now() >= deadline) return false;
@@ -388,7 +411,7 @@ const dialogLines = (dialogs) => dialogs.map((d) => `dial  auto-accepted ${d}`);
 /* ------------------------------------------------------------ page lifecycle */
 
 export const cmdOpen = async (args) => {
-  const url = resolveTarget(args._[0]);
+  const url = await resolveNav(args._[0]);
   if (!url) throw new Error('usage: browsin open <url|file>');
   const { cdp, viewport, dialogs } = await connect();
   const stopLogs = await recordLogs(cdp, { navigation: true });
@@ -515,7 +538,7 @@ const gateLine = (v, navError) => {
  * `--json` prints the verdict for a machine.
  */
 export const cmdCheck = async (args) => {
-  const url = resolveTarget(args._[0]);
+  const url = await resolveNav(args._[0]);
   if (!url) throw new Error('usage: browsin check <url|file>');
   const failOn = parseFailOn(args.failOn);
   const ignore = parseIgnore(args.ignore);
@@ -554,11 +577,12 @@ export const cmdCheck = async (args) => {
   // redirect); the rest (warn, resource, the collector's http/neterr) from the page.
   const logs = await stopLogs();
   const net = stopNet();
+  const glWarn = glWarning(await pageGL(cdp));
   const stats = JSON.parse(await cdp.eval(`JSON.stringify({
     nodes: document.querySelectorAll('*').length,
     overflowX: document.documentElement.scrollWidth > innerWidth + 1,
     scrollHeight: document.documentElement.scrollHeight,
-    emptyBody: document.body ? document.body.innerText.trim().length === 0 : true
+    emptyBody: document.body ? document.body.innerText.trim().length === 0 && !document.querySelector('canvas') : true
   })`));
   await afterAction(cdp);
   cdp.close();
@@ -568,6 +592,7 @@ export const cmdCheck = async (args) => {
   const warnings = [];
   if (stats.emptyBody) warnings.push('body renders no text');
   if (stats.overflowX) warnings.push('horizontal overflow at this viewport');
+  if (glWarn) warnings.push(glWarn.replace(/^warn  /, ''));
 
   let shot = null;
   let snapText = null;
@@ -589,6 +614,7 @@ export const cmdCheck = async (args) => {
     ...notes.map((n) => `note  ${n}`), ...dialogLines(dialogs)];
   if (stats.emptyBody) out.push(`warn  body renders no text — app may not have mounted; retry with --wait, e.g. browsin check <url> --wait 'document.querySelector("#root")?.children.length > 0'`);
   if (stats.overflowX) out.push('warn  horizontal overflow at this viewport');
+  if (glWarn) out.push(glWarn);
   out.push(...renderNetwork(net, { all: !!args.net }), ...logSummary(logs));
   if (settleMs && v.pending.length) {
     out.push(`note  ${plural(v.pending.length, 'request')} still in flight after settling:`,
@@ -604,7 +630,8 @@ export const cmdReload = async (args) => {
   const stopLogs = await recordLogs(cdp, { navigation: true });
   const stopNet = await recordNetwork(cdp);
   const loaded = cdp.once('Page.loadEventFired', { timeout: Number(args.timeout || 15000) }).catch(() => null);
-  await cdp.send('Page.reload', { ignoreCache: !!args.hard });
+  const hard = !!args.hard || !cacheWanted();
+  await cdp.send('Page.reload', { ignoreCache: hard });
   await loaded;
   await waitForExpression(cdp, 'document.readyState === "complete"', 3000);
   const waited = args.wait ? await waitNotes(cdp, args.wait, Number(args.timeout || 15000)) : [];
@@ -614,7 +641,7 @@ export const cmdReload = async (args) => {
   const net = stopNet();
   await afterAction(cdp);
   cdp.close();
-  return [`reload ${head.url}${args.hard ? ' (cache bypassed)' : ''}`, ...waited, ...dialogLines(dialogs),
+  return [`reload ${head.url}${hard ? ' (cache bypassed)' : ''}`, ...waited, ...dialogLines(dialogs),
     ...renderNetwork(net, { all: !!args.net }), ...logSummary(logs)].join('\n');
 };
 
@@ -640,6 +667,7 @@ export const cmdBack = async () => {
 export const cmdSnapshot = async (args) => {
   const { cdp, viewport } = await connect();
   const data = JSON.parse(await cdp.eval(SNAPSHOT));
+  const glWarn = glWarning(await pageGL(cdp));
   cdp.close();
 
   const limit = Number(args.limit || 60);
@@ -668,6 +696,7 @@ export const cmdSnapshot = async (args) => {
     out.push('  ' + bits.join(' '));
   }
   if (rows.length > shown.length) out.push(`  (+${rows.length - shown.length} more — --limit N)`);
+  if (glWarn) out.push(glWarn);
   return out.join('\n');
 };
 
@@ -1136,6 +1165,14 @@ export const cmdViewport = async (args) => {
   return `view  ${viewport.width}x${viewport.height} @${viewport.dpr}x${viewport.mobile ? ' mobile' : ''} (persisted)`;
 };
 
+/** GPU, audio and cache as the running browser really has them (its argv). */
+const flagsLine = (pid) => {
+  const f = pid ? launchFlags(pid) : null;
+  const gpu = !f ? '?' : f.gpu ? `on${f.angle ? ` (${f.angle})` : ''}` : 'off (SwiftShader)';
+  const srv = serveInfo(ROOT);
+  return `flags gpu ${gpu} · audio ${!f ? '?' : f.muted ? 'muted' : 'ON'} · cache ${cacheWanted() ? 'on' : 'off'}${srv ? ` · serve ${srv.url}` : ''}`;
+};
+
 export const cmdStatus = async () => {
   const s = await browserStatus();
   const doc = cmdDoctor();
@@ -1152,6 +1189,7 @@ export const cmdStatus = async () => {
     sessLine,
     `bin   ${bin}`,
     `view  ${vp.width}x${vp.height} @${vp.dpr}x`,
+    flagsLine(s.pid),
     `prof  ${PROFILE} (cookies persist until --fresh, the idle TTL or the session cap)`,
     doc].join('\n');
 };
@@ -1232,14 +1270,16 @@ export const cmdTabs = async (args) => {
 export const cmdDown = async (args) => {
   // A recording must never outlive its browser: drop the frames and the state.
   const wasRecording = cancelRecording();
-  const recNote = wasRecording ? ' · active recording canceled (frames discarded)' : '';
+  let recNote = wasRecording ? ' · active recording canceled (frames discarded)' : '';
   if (args.all) {
+    for (const s of listSessions()) stopServe(s.dir);
     const victims = await shutdownAll();
     if (args.fresh) rmSync(BASE, { recursive: true, force: true });
     const what = victims.length ? `stopped: ${victims.join(', ')}` : 'nothing was running';
     return `down  ${what} (all sessions)${recNote}${args.fresh ? ' · everything wiped' : ''}`;
   }
   const stopped = await shutdown();
+  if (stopServe(ROOT)) recNote += ' · server stopped';
   if (args.fresh) {
     rmSync(PROFILE, { recursive: true, force: true });
     return `down  ${stopped ? 'browser stopped' : 'nothing was running'} · profile wiped (logged out everywhere)${recNote}`;
@@ -1357,4 +1397,45 @@ export const cmdLogin = async (args) => {
     ...(note ? [`note  interstitial shown first: "${note}" — the user reads the why before the site loads`] : []),
     ...loginGuideLines({ ttlMin: TTL_MIN, maxSessions: MAX_SESSIONS }),
   ].join('\n');
+};
+
+/* ------------------------------------------------------------ web games */
+
+/**
+ * `browsin serve <dir> [--port N]` — a no-cache static server for the session
+ * (see src/serve.mjs); `serve` alone says what is served, `serve stop` stops it.
+ * `check <dir>` / `open <dir>` start it themselves.
+ */
+export const cmdServe = async (args) => {
+  const [sub] = args._;
+  if (!sub) {
+    const s = serveInfo(ROOT);
+    return s ? `serve ${s.url} ← ${s.dir}` : 'serve nothing served';
+  }
+  if (sub === 'stop') return stopServe(ROOT) ? 'serve stopped' : 'serve nothing served';
+  ensureDirs();
+  if (args.port !== undefined && !/^\d+$/.test(String(args.port))) throw new Error('--port needs a number');
+  const s = await ensureServe(ROOT, sub, { port: args.port && Number(args.port), ttlMin: TTL_MIN });
+  return `serve ${s.url} ← ${s.dir}${s.reused ? ' (already up)' : ''}`;
+};
+
+/**
+ * `browsin perf [url|dir] [--seconds N] [--trace] [-o trace.json]` — frame
+ * times, allocation rate and main-thread share on the current page (or after
+ * navigating). See src/perf.mjs.
+ */
+export const cmdPerf = async (args) => {
+  const seconds = args.seconds === undefined ? 5 : Number(args.seconds);
+  if (!(seconds > 0 && seconds <= 120)) throw new Error('--seconds must be between 0 and 120');
+  const url = args._[0] ? await resolveNav(args._[0]) : null;
+  const { cdp } = await connect();
+  try {
+    if (url) await navigate(cdp, url, { waitExpr: args.wait, timeout: Number(args.timeout || 15000), noWait: !!args['no-wait'] });
+    const traceFile = args.trace || args.o
+      ? resolvePath(typeof args.o === 'string' ? args.o : join(ROOT, 'perf', `trace-${Date.now()}.json`)) : null;
+    const lines = await measurePerf(cdp, { seconds, traceFile });
+    const gl = glWarning(await pageGL(cdp));
+    if (gl) lines.push(gl);
+    return lines.join('\n');
+  } finally { cdp.close(); }
 };

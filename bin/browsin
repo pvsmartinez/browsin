@@ -18,7 +18,8 @@ const c = await import('../src/commands.mjs');
 const fs = await import('node:fs');
 
 const BOOLEAN = new Set(['full', 'mobile', 'all', 'no-snap', 'no-wait', 'no-background', 'help', 'version', 'landscape',
-  'jpeg', 'hard', 'fresh', 'net', 'failed', 'onscreen', 'append', 'enter', 'css-page-size', 'keep-frames', 'json']);
+  'jpeg', 'hard', 'fresh', 'net', 'failed', 'onscreen', 'append', 'enter', 'css-page-size', 'keep-frames', 'json',
+  'trace']);
 // Flags that may repeat; every occurrence is kept, in order.
 const REPEATABLE = new Set(['ignore']);
 
@@ -59,6 +60,7 @@ const COMMANDS = {
   upload: c.cmdUpload, download: c.cmdDownload, drag: c.cmdDrag, scroll: c.cmdScroll,
   viewport: c.cmdViewport, login: c.cmdLogin, status: c.cmdStatus, doctor: c.cmdDoctor,
   tabs: c.cmdTabs, record: c.cmdRecord, gc: c.cmdGc, down: c.cmdDown,
+  serve: c.cmdServe, perf: c.cmdPerf,
 };
 
 const ALIASES = { snaps: 'snapshot', ss: 'snapshot', shot: 'snap', screenshot: 'snap', pic: 'snap',
@@ -85,6 +87,9 @@ act        click <sel> · hover <sel> · type <sel> <text> [--enter]
            drag <fromSel> <toSel> | drag <sel> --by dx,dy
            scroll <y|top|bottom|selector>
            tabs [list] · tabs use N · tabs close N · tabs auto
+web game   serve <dir> [--port N] · serve stop     no-cache static server, stopped by down
+           (check|open <dir> serve it themselves)
+           perf [url|dir] [--seconds 5] [--trace [-o f.json]]   fps/frame-time, alloc rate, main thread
 manage     viewport [1280x800|iphone|ipad|desktop|wide] [--dpr N] [--mobile]
            login [url] [--note "why"]     visible window to sign in by hand, once; --note shows an
                                   interstitial first, explaining to the user why the window opened
@@ -103,6 +108,10 @@ Flags: --wait '<expr>'  --timeout ms  --dpr N  --nth N  --clip SEL --pad px  --f
        --append  --enter  --net  --all  --no-snap  --no-wait  --hard  --fresh
        --fail-on errors|exceptions,console,network,wait  --json  --settle ms  --ignore REGEX
        --fps N  --max-seconds N  --max-gap s  --keep-frames
+Launch (any command; a running browser started otherwise is relaunched):
+       --gpu / --no-gpu  (BROWSIN_GPU=1|0; default on for macOS: ANGLE Metal, else SwiftShader)
+       --audio           (BROWSIN_AUDIO=1; muted by default)
+HTTP cache is off for every command (BROWSIN_CACHE=1 keeps it): edits are live on reload.
 
 Never uses your Chrome profile: a throwaway profile in /tmp/browsin, on the headless shell
 (an installed Chrome only as a fallback, which doctor flags).
@@ -139,7 +148,14 @@ const suggestCommand = (word) => {
   return bestD <= 2 ? best : null;
 };
 
-const [firstArg, ...rest] = process.argv.slice(2);
+// Launch flags may come before the command too (`browsin --gpu check …`).
+const LAUNCH = { '--gpu': ['BROWSIN_GPU', '1'], '--no-gpu': ['BROWSIN_GPU', '0'], '--audio': ['BROWSIN_AUDIO', '1'] };
+const argv = process.argv.slice(2).filter((tok) => {
+  if (!LAUNCH[tok]) return true;
+  process.env[LAUNCH[tok][0]] = LAUNCH[tok][1];
+  return false;
+});
+const [firstArg, ...rest] = argv;
 // help/version may arrive as the first token itself, not as a flag of a command.
 const HELP_TOKENS = new Set(['help', '--help', '-h']);
 const VERSION_TOKENS = new Set(['--version', '-v']);

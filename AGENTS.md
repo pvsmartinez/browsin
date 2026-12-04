@@ -43,7 +43,7 @@ mexer** — ela tem os comandos, as receitas e as armadilhas.
   `pageTarget`; sem pin, segue a primeira aba. `gc` também varre bases irmãos `browsin*` (dirs
   por-run do kit, testes) e mata browser órfão sem state — sem apagar arquivos alheios
   (`BROWSIN_ORPHAN_GRACE_S` dá a carência, default 300s).
-- **Rode `test/suite.sh` (~220 casos) antes de dar qualquer mudança por pronta.** Ele cobre os
+- **Rode `test/suite.sh` (~260 casos) antes de dar qualquer mudança por pronta.** Ele cobre os
   buracos que já morderam: escala dobrada de `--dpr`, `confirm()` que trava a página, offset de
   coordenada dentro de iframe, download de blob, PDF paginado, e sessões concorrentes (isolamento,
   `gc`, órfão, cap, `down --all`).
@@ -67,6 +67,14 @@ mexer** — ela tem os comandos, as receitas e as armadilhas.
   buffer inteiro ao `logs`. Navegação (`open`, `reload`, `check`) descarta o que veio antes da
   marca; ação mantém. Não leia `window.__browsin` direto num comando novo: era assim que `open` e
   `reload` perdiam o erro logado antes de um redirect. Só o `logs` lê o buffer puro.
+- **Jogo web: GPU, áudio, cache, serve, perf.** GPU é flag de processo (`gpuFlags` em
+  `src/browser.mjs`): on por padrão no macOS (`--use-angle=metal`, funciona no headless shell),
+  `--no-gpu` = `--disable-gpu --enable-unsafe-swiftshader`. Flag explícita que diverge do browser
+  vivo relança (o `state` guarda `gpu`/`muted`; adotado, lidos do argv). O cache HTTP é desligado
+  no `attachPage` de todo comando (por sessão CDP — tem que ser reenviado a cada attach).
+  `src/serve.mjs` é o servidor por sessão: se mata sozinho quando o `serve.json` some ou após o
+  TTL ocioso — não precisa de janitor. `src/webgl.mjs` é o hook de `getContext` que alimenta o
+  aviso de SwiftShader; `src/perf.mjs`, o `perf`. Saídas curtas: número, não prosa.
 - Comando ou flag novo: atualize `README.md`, `skills/browsin/SKILL.md` **e** a suíte. Ferramenta
   sem skill em dia não é chamada por ninguém.
 - `skills/ui-mocks/` é a segunda skill: o ofício de mostrar uma tela antes de construí-la, usando o

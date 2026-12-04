@@ -138,7 +138,7 @@ Configuração — workspace (`<raiz>/.pi/tools.json`) ou global (`~/.pi/agent/t
 
 | | |
 |---|---|
-| `check <url\|arquivo>` | navega, lista problemas, rede e print — uma chamada; com `--fail-on`, vira QA gate (abaixo) |
+| `check <url\|arquivo\|pasta>` | navega, lista problemas, rede e print — uma chamada; com `--fail-on`, vira QA gate (abaixo). Uma pasta é servida por http (`serve`) |
 | `open <url\|arquivo>` · `reload [--hard]` · `back` | navegação |
 | `snapshot` | **comece aqui**: o que tem na tela, como seletores acionáveis |
 | `dom <sel>` | rect, visibilidade, estilos computados, `outerHTML` truncado |
@@ -155,6 +155,8 @@ Configuração — workspace (`<raiz>/.pi/tools.json`) ou global (`~/.pi/agent/t
 | `scroll <y\|top\|bottom\|seletor>` | posiciona a página |
 | `viewport [1280x800\|iphone\|ipad\|desktop\|wide]` | persiste entre chamadas |
 | `login [url] [--note "motivo"]` | janela **visível** para autenticar à mão, uma vez; com `--note`, abre primeiro uma intersticial explicando ao usuário por que a janela surgiu |
+| `serve <pasta> [--port N]` · `serve` · `serve stop` | servidor estático da sessão, sem cache, parado pelo `down` (jogo web abaixo) |
+| `perf [url\|pasta] [--seconds 5] [--trace [-o f.json]]` | fps e frame time, taxa de alocação, thread principal; `--trace` salva o trace |
 | `status` · `doctor` · `gc` · `down [--fresh\|--all]` | inspeciona / mata (e opcionalmente desloga) |
 
 Seletores aceitam **CSS** ou **`text=Entrar`** — endereçar pelo que o usuário lê, em vez de
@@ -168,6 +170,41 @@ browsin text                          # página inteira (default: body, cap de 2
 browsin text 'main article' --limit 400
 browsin text '.card' --nth 1          # 2º match, quando o seletor casa com vários
 ```
+
+### Jogo web (WebGL, Three.js)
+
+```bash
+browsin check ./meu-jogo            # serve a pasta (http, sem cache) e abre; canvas conta como mount
+browsin perf --seconds 5            # na página atual: 4 linhas
+browsin perf ./meu-jogo --trace     # + long tasks, pausas de GC, top self-time; trace salvo p/ DevTools
+```
+
+```
+perf  5.0s · 298 frames · 59.6 fps · gl Metal Apple M1
+frame p50 16.7 · p95 16.8 · p99 33.4 · max 66.7 ms · >25ms 3 (1.2s 2.3s 4.0s) · >50ms 1 (2.3s)
+heap  12.3→14.1 MB (peak 18.0) · alloc 3.2 MB/s · gc≈4 · top update particles.js:120 41%, …
+main  busy 40% · script 32% · layout 1% · style 2%
+```
+
+- **GPU de verdade, por padrão no macOS.** O browser sobe com ANGLE sobre Metal (`--use-angle=metal`,
+  headless, sem janela); antes era `--disable-gpu` e o WebGL rodava em SwiftShader — perf 10x pior e
+  imagem diferente. `--no-gpu` (ou `BROWSIN_GPU=0`) volta ao SwiftShader; `--gpu` / `BROWSIN_GPU=1`
+  liga fora do macOS (flags de Linux são um palpite não testado: `BROWSIN_GPU_FLAGS` as substitui).
+  São flags do processo: pedidas num comando cujo browser subiu de outro jeito, ele é **relançado**
+  (a página se perde). `status` mostra o que o browser tem (`flags gpu on (metal) · audio muted ·
+  cache off`). `check`, `snapshot` e `perf` avisam quando a página usa WebGL em SwiftShader.
+- **Áudio mudo** (`--mute-audio`) por padrão; `--audio` / `BROWSIN_AUDIO=1` liga.
+- **Cache HTTP desligado** em todo comando (`Network.setCacheDisabled`), e o `reload` já é hard: um
+  módulo ES editado aparece no próximo load, qualquer que seja o servidor. `BROWSIN_CACHE=1` religa.
+  O que a página buscar sozinha *entre* comandos ainda passa pelo cache — o `serve` manda
+  `no-store`, que cobre esse caso também.
+- **`serve`**: `node:http`, um processo por sessão, `127.0.0.1`, MIME de jogo (`.mjs`, `.wasm`,
+  `.glb`, `.ktx2`…), byte ranges, nunca sai da pasta. Some com `down`/`down --all`, sozinho quando a
+  sessão é coletada (o `serve.json` sumiu) ou após o TTL sem request. `check`/`open`/`perf <pasta>`
+  o sobem; a porta se mantém entre trocas de pasta.
+- **`perf`**: um loop de rAF ao lado do jogo (frame time real), o heap profiler por amostragem
+  contando o que o GC já coletou (taxa de alocação, não o vivo) e `Performance.getMetrics`. `gc≈` é a
+  contagem de quedas do heap (aproximada); com `--trace` o número exato vem do trace.
 
 ### QA gate: `check --fail-on`
 
@@ -298,6 +335,8 @@ subo é `BROWSIN_ORPHAN_GRACE_S` (default 300s).
 | `BROWSIN_SESSION` | namespace da sessão (default: `PI_SESSION_ID`, senão `CLAUDE_CODE_SESSION_ID`, senão `TERM_SESSION_ID`, senão `default`) |
 | `BROWSIN_DIR` | raiz (default `/tmp/browsin`); sessões nomeadas viram subdiretório, a `default` fica na raiz |
 | `BROWSIN_PORT` | porta fixa (default: 9377 + hash da sessão) |
+| `BROWSIN_GPU` (1/0) · `BROWSIN_GPU_FLAGS` | GPU (default on no macOS) e as flags exatas quando ligada |
+| `BROWSIN_AUDIO=1` · `BROWSIN_CACHE=1` | som ligado · cache HTTP ligado (default: mudo, sem cache) |
 | `BROWSIN_TTL_MIN` · `BROWSIN_MAX_SESSIONS` | coleta: ociosidade e teto de sessões vivas |
 | `BROWSIN_JANITOR` (=off desliga) · `BROWSIN_JANITOR_INTERVAL_S` | zelador pós-harness: desliga e intervalo (default 600s) |
 | `BROWSIN_CDP_TIMEOUT_MS` | deadline default de **cada mensagem CDP no WebSocket** (60000; `0` espera para sempre). É o único tier que a variável move: não toca `/json/*` de controle (5s; `tabs close` pede 2s), `snap`/`pdf` (180s), o handshake do WebSocket (10s) nem a espera de evento (`once`, 15s ou o `--timeout` do comando). Estourou, o comando sai 1 em vez de pendurar e segurar o lock da sessão |

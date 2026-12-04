@@ -7,6 +7,7 @@ import { ensureDirs, findBinary, readState, writeState, PORT, PROFILE, STATE_FIL
 import { gc, isAlive, listSessions } from './gc.mjs';
 import { acquireSessionLock } from './lock.mjs';
 import { spawnJanitor } from './janitor.mjs';
+import { GLHOOK } from './webgl.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const endpoint = (port, path) => `http://127.0.0.1:${port}${path}`;
@@ -73,6 +74,49 @@ const isOurs = (pid) => {
  */
 const noSandboxForced = () => /^(1|true|yes)$/i.test(process.env.BROWSIN_NO_SANDBOX || '');
 
+/** `1/true/yes/on` → true, `0/false/no/off` → false, unset/other → null. */
+const envFlag = (name) => {
+  const v = process.env[name] || '';
+  if (/^(1|true|yes|on)$/i.test(v)) return true;
+  if (/^(0|false|no|off)$/i.test(v)) return false;
+  return null;
+};
+const MAC = process.platform === 'darwin';
+
+/**
+ * GPU is a launch-time property of the browser, not of a command. On macOS it is
+ * on by default: `--disable-gpu` put WebGL on SwiftShader, so a Three.js game
+ * measured 10x slower than it is and rendered differently. ANGLE on Metal works
+ * in the headless shell (no window, no display needed). Elsewhere it stays off
+ * unless asked — the Linux flags are a best guess, `BROWSIN_GPU_FLAGS` replaces
+ * them. `--no-gpu` / `BROWSIN_GPU=0` is the old SwiftShader behaviour, kept
+ * WebGL-capable with `--enable-unsafe-swiftshader` (newer Chromes refuse the
+ * silent software fallback without it).
+ */
+export const gpuWanted = () => envFlag('BROWSIN_GPU') ?? MAC;
+const gpuExplicit = () => envFlag('BROWSIN_GPU') !== null;
+export const gpuFlags = (on) => {
+  if (!on) return ['--disable-gpu', '--enable-unsafe-swiftshader'];
+  if (process.env.BROWSIN_GPU_FLAGS) return process.env.BROWSIN_GPU_FLAGS.split(/\s+/).filter(Boolean);
+  return MAC ? ['--use-angle=metal']
+    : ['--ignore-gpu-blocklist', '--enable-gpu-rasterization', '--use-angle=vulkan', '--enable-features=Vulkan'];
+};
+
+/** The HTTP cache is disabled unless BROWSIN_CACHE=1 (see attachPage). */
+export const cacheWanted = () => envFlag('BROWSIN_CACHE') === true;
+
+/** Audio is muted unless asked: a headless game must not play on the user's speakers. */
+const audioWanted = () => envFlag('BROWSIN_AUDIO') === true;
+
+/** What a running browser was actually started with, read from its argv (adopted ones too). */
+export const launchFlags = (pid) => {
+  let args = '';
+  try { args = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
+  catch { return null; }
+  const angle = /--use-angle=(\S+)/.exec(args)?.[1];
+  return { gpu: !/--disable-gpu(\s|$)/.test(args), angle: angle || null, muted: /--mute-audio(\s|$)/.test(args) };
+};
+
 /**
  * Starts the headless shell if it is not already listening. Idempotent within
  * the session; two sessions never adopt each other, because each probes its
@@ -91,7 +135,18 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
   const home = state.port || PORT;
   let running = await probe(home);
   if (running && isAlive(state.pid)) {
-    if (!headed && state.headed) {
+    const wantGpu = gpuWanted();
+    const wantAudio = audioWanted();
+    const mismatch = (gpuExplicit() && state.gpu !== undefined && state.gpu !== wantGpu)
+      || (envFlag('BROWSIN_AUDIO') !== null && state.muted !== undefined && state.muted === wantAudio);
+    if (mismatch) {
+      // --gpu/--no-gpu/--audio asked for a browser started otherwise: those are
+      // process flags, so relaunch on the same profile (the page is lost; the
+      // viewport and the sandbox fallback are kept).
+      await shutdown();
+      writeState({ port: home, viewport: state.viewport, noSandbox: state.noSandbox });
+      running = null;
+    } else if (!headed && state.headed) {
       // A window opened by `login` must not silently drive a normal command.
       // Close it and fall through to a headless relaunch on the same profile:
       // cookies persist, the user's screen is freed, and a plain command is
@@ -110,7 +165,8 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
     // browser must never be adopted.
     const owner = portOwner(home);
     if (isOurs(owner)) {
-      writeState({ pid: owner, port: home, adopted: true });
+      const f = launchFlags(owner);
+      writeState({ pid: owner, port: home, adopted: true, ...(f ? { gpu: f.gpu, muted: f.muted } : {}) });
       return { started: false, port: home, version: running.Browser };
     }
     // Foreign browser on our deterministic port — walk forward for a free one.
@@ -118,6 +174,8 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
 
   ensureDirs();
   const bin = findBinary({ needsWindow: headed });
+  const gpu = gpuWanted();
+  const muted = !audioWanted();
   // Another session may already hold our deterministic port — walk forward.
   for (let attempt = 0; attempt < 20; attempt++) {
     const port = home + attempt;
@@ -132,9 +190,9 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
       // cannot read: without this, a `login` is silently lost on the headless
       // relaunch. The mock key is shared by both builds (and skips the prompt).
       '--use-mock-keychain',
-      '--disable-gpu',
+      ...gpuFlags(gpu),
       '--hide-scrollbars',
-      '--mute-audio',
+      ...(muted ? ['--mute-audio'] : []),
       '--disable-background-timer-throttling',
       '--disable-renderer-backgrounding',
       'about:blank',
@@ -152,7 +210,7 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
     writeState({
       pid: child.pid, port, binary: bin.path, headlessShell: bin.shell, headed,
       injectedIds: [], startedAt: Date.now(), lastUsed: Date.now(),
-      noSandbox: sandboxOff,
+      noSandbox: sandboxOff, gpu, muted,
     });
 
     for (let i = 0; i < 60; i++) {
@@ -200,6 +258,17 @@ const attachPage = async (port) => {
   const cdp = await CDP.attach(target.webSocketDebuggerUrl);
   try {
     await cdp.send('Page.enable');
+    // ES modules served by a plain static server (python -m http.server) are
+    // cached by Chrome: after an edit the agent kept testing the old code until
+    // a hard reload. The HTTP cache is off for every command's lifetime —
+    // navigation, reload, perf — unless BROWSIN_CACHE=1. Per CDP session, so
+    // it has to be re-sent on every attach.
+    if (!cacheWanted()) {
+      // Small body buffer, same as recordNetwork: a game's assets must not be
+      // kept in the browser's memory just because the protocol is listening.
+      await cdp.send('Network.enable', { maxTotalBufferSize: 1_000_000 });
+      await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+    }
   } catch (err) {
     cdp.close?.();
     throw err;
@@ -244,7 +313,7 @@ export const connect = async ({ headed = false } = {}) => {
     await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: id }).catch(() => {});
   }
   const injectedIds = [];
-  for (const source of [COLLECTOR, QUERY]) {
+  for (const source of [COLLECTOR, QUERY, GLHOOK]) {
     const { identifier } = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source });
     injectedIds.push(identifier);
   }
@@ -252,7 +321,7 @@ export const connect = async ({ headed = false } = {}) => {
   writeState({ injectedIds, lastUsed: Date.now() });
 
   // The document already loaded is not covered by the hook above.
-  for (const source of [COLLECTOR, QUERY]) await cdp.eval(source).catch(() => {});
+  for (const source of [COLLECTOR, QUERY, GLHOOK]) await cdp.eval(source).catch(() => {});
 
   // An unanswered confirm()/alert() blocks the renderer forever, and a headless
   // browser has nobody to click it. Always answer, and record that we did.
