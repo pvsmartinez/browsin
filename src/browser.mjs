@@ -1,16 +1,21 @@
 import { spawn, execFileSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { createServer } from 'node:net';
 import { CDP, cdpHttp } from './cdp.mjs';
 import { COLLECTOR } from './collector.mjs';
 import { QUERY } from './query.mjs';
-import { ensureDirs, findBinary, readState, writeState, PORT, PROFILE, STATE_FILE, SESSION } from './paths.mjs';
-import { gc, isAlive, listSessions } from './gc.mjs';
+import { ensureDirs, findBinary, readState, writeState, FREEZE_S, PORT, PROFILE, ROOT, STATE_FILE, SESSION } from './paths.mjs';
+import { gc, gcDue, isAlive, listSessions } from './gc.mjs';
 import { acquireSessionLock } from './lock.mjs';
 import { spawnJanitor } from './janitor.mjs';
 import { GLHOOK } from './webgl.mjs';
+import { takeSleepCookies, thawPages } from './rest.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const endpoint = (port, path) => `http://127.0.0.1:${port}${path}`;
+
+/** Notes about the browser itself go to stderr: `js`/`text`/`--json` own stdout. */
+const note = (msg) => process.stderr.write(`note  ${msg}\n`);
 
 /**
  * One browser per session means two commands must not drive it at once: in a
@@ -24,16 +29,29 @@ let lockRelease = null;
 const ensureSessionLock = async () => {
   if (lockRelease) return;
   lockRelease = await acquireSessionLock();
-  process.once('exit', () => { try { lockRelease?.(); } catch { /* exiting */ } });
+  process.once('exit', () => {
+    // Idle time counts from the end of a command, not from its start: a long
+    // `wait` or `perf` must not be paused the moment it returns.
+    try { if (readState().pid) writeState({ lastUsed: Date.now() }); } catch { /* exiting */ }
+    try { lockRelease?.(); } catch { /* exiting */ }
+  });
 };
 
 const probe = async (port) => {
-  try {
-    const res = await fetch(endpoint(port, '/json/version'), { signal: AbortSignal.timeout(700) });
-    return res.ok ? await res.json() : null;
-  } catch {
-    return null;
-  }
+  try { return await cdpHttp(port, '/json/version', { timeout: 700 }); } catch { return null; }
+};
+
+/** Can a browser bind this port? Asked by binding it — an `lsof` costs 50x more. */
+const portTaken = (port) => new Promise((resolve) => {
+  const srv = createServer();
+  srv.once('error', () => resolve(true));
+  srv.listen({ port, host: '127.0.0.1', exclusive: true }, () => srv.close(() => resolve(false)));
+});
+
+const waitExit = async (pid, timeoutMs) => {
+  const deadline = Date.now() + timeoutMs;
+  while (isAlive(pid) && Date.now() < deadline) await sleep(10);
+  return !isAlive(pid);
 };
 
 /** The pid listening on a CDP port, asked of the OS instead of of state.json. */
@@ -48,8 +66,19 @@ const portOwner = (port) => {
   return null;
 };
 
-/** This session's port: the one state.json remembers, else the deterministic one. */
-const homePort = () => readState().port || PORT;
+/**
+ * The port is Chrome's own pick (`--remote-debugging-port=0`), read from the file
+ * it writes in *our* profile. A port chosen by us could be lost in a race: two
+ * sessions starting together both saw it free, the loser's browser stayed up
+ * without it, and its commands silently drove the winner's page.
+ */
+const PORT_FILE = join(PROFILE, 'DevToolsActivePort');
+const activePort = () => {
+  try { return Number(readFileSync(PORT_FILE, 'utf8').split('\n')[0]) || null; } catch { return null; }
+};
+
+/** This session's port: the one state.json remembers, else the one its browser wrote down. */
+const homePort = () => readState().port || activePort() || PORT;
 
 /**
  * Does this pid belong to *this* session — i.e. is it a Chrome running on our
@@ -105,6 +134,9 @@ export const gpuFlags = (on) => {
 /** The HTTP cache is disabled unless BROWSIN_CACHE=1 (see attachPage). */
 export const cacheWanted = () => envFlag('BROWSIN_CACHE') === true;
 
+const DEFAULT_VIEWPORT = { width: 1280, height: 800, dpr: 1 };
+const sizeOf = (vp) => `${vp.width}x${vp.height}`;
+
 /** Audio is muted unless asked: a headless game must not play on the user's speakers. */
 const audioWanted = () => envFlag('BROWSIN_AUDIO') === true;
 
@@ -120,21 +152,23 @@ export const launchFlags = (pid) => {
 /**
  * Starts the headless shell if it is not already listening. Idempotent within
  * the session; two sessions never adopt each other, because each probes its
- * own port. Runs the GC first — spawning is exactly when a dead session's
- * memory matters.
+ * own port. Runs the GC before spawning — that is exactly when a dead session's
+ * memory matters; with the browser already up, only when none ran in 5 min (the
+ * janitor covers the rest).
  */
 export const launch = async ({ headed = false, noSandbox = false } = {}) => {
   await ensureSessionLock();
-  await gc();
   // The GC only runs when a CLI command does — without a janitor, the last
   // browser whose harness died outlives the machine's patience. Spawn one per
   // base (it self-deduplicates by lock and exits when nothing is left to reap).
   spawnJanitor();
 
   const state = readState();
-  const home = state.port || PORT;
-  let running = await probe(home);
-  if (running && isAlive(state.pid)) {
+  const home = homePort();
+  let running = state.asleep ? null : await probe(home);
+  const warm = running && isAlive(state.pid);
+  if (!warm || gcDue()) await gc();
+  if (warm) {
     const wantGpu = gpuWanted();
     const wantAudio = audioWanted();
     const mismatch = (gpuExplicit() && state.gpu !== undefined && state.gpu !== wantGpu)
@@ -144,7 +178,7 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
       // process flags, so relaunch on the same profile (the page is lost; the
       // viewport and the sandbox fallback are kept).
       await shutdown();
-      writeState({ port: home, viewport: state.viewport, noSandbox: state.noSandbox });
+      writeState({ port: home, viewport: state.viewport, noSandbox: state.noSandbox, keepAwake: state.keepAwake });
       running = null;
     } else if (!headed && state.headed) {
       // A window opened by `login` must not silently drive a normal command.
@@ -166,23 +200,26 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
     const owner = portOwner(home);
     if (isOurs(owner)) {
       const f = launchFlags(owner);
-      writeState({ pid: owner, port: home, adopted: true, ...(f ? { gpu: f.gpu, muted: f.muted } : {}) });
+      // Nothing remembers whether its pages were paused: resume them to be sure.
+      writeState({ pid: owner, port: home, adopted: true, frozen: 'unknown', ...(f ? { gpu: f.gpu, muted: f.muted } : {}) });
       return { started: false, port: home, version: running.Browser };
     }
-    // Foreign browser on our deterministic port — walk forward for a free one.
+    // Not ours: a stale port that another browser now holds.
   }
 
   ensureDirs();
   const bin = findBinary({ needsWindow: headed });
   const gpu = gpuWanted();
   const muted = !audioWanted();
-  // Another session may already hold our deterministic port — walk forward.
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const port = home + attempt;
-    if ((await probe(port)) || portOwner(port)) continue;
+  const vp = state.viewport || DEFAULT_VIEWPORT;
+  // BROWSIN_PORT pins it by hand; a pinned port that is taken walks forward.
+  let pinned = process.env.BROWSIN_PORT ? PORT : 0;
+  for (let attempt = 0; attempt < 20; attempt++, pinned &&= pinned + 1) {
+    if (pinned && (await portTaken(pinned))) continue;
+    rmSync(PORT_FILE, { force: true });
 
     const args = [
-      `--remote-debugging-port=${port}`,
+      `--remote-debugging-port=${pinned}`,
       `--user-data-dir=${PROFILE}`,
       '--no-first-run',
       '--no-default-browser-check',
@@ -191,7 +228,11 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
       // relaunch. The mock key is shared by both builds (and skips the prompt).
       '--use-mock-keychain',
       ...gpuFlags(gpu),
+      // One helper process less per browser. Only where gpuFlags passes no
+      // --enable-features of its own: the last one on the line wins.
+      ...(bin.shell && !gpuFlags(gpu).some((f) => f.startsWith('--enable-features')) ? ['--enable-features=NetworkServiceInProcess2'] : []),
       '--hide-scrollbars',
+      ...(bin.shell ? [`--window-size=${vp.width},${vp.height}`] : []),
       ...(muted ? ['--mute-audio'] : []),
       '--disable-background-timer-throttling',
       '--disable-renderer-backgrounding',
@@ -208,23 +249,24 @@ export const launch = async ({ headed = false, noSandbox = false } = {}) => {
     child.on('error', () => {});
     child.unref();
     writeState({
-      pid: child.pid, port, binary: bin.path, headlessShell: bin.shell, headed,
-      injectedIds: [], startedAt: Date.now(), lastUsed: Date.now(),
-      noSandbox: sandboxOff, gpu, muted,
+      pid: child.pid, port: pinned || null, binary: bin.path, headlessShell: bin.shell, headed,
+      startedAt: Date.now(), lastUsed: Date.now(), frozen: false, adopted: false,
+      noSandbox: sandboxOff, gpu, muted, win: bin.shell ? sizeOf(vp) : null,
     });
 
-    for (let i = 0; i < 60; i++) {
-      await sleep(100);
-      const v = await probe(port);
+    for (const t0 = Date.now(); Date.now() - t0 < 15000;) {
+      await sleep(20);
+      const port = activePort() || pinned;
+      const v = port ? await probe(port) : null;
+      if (v && !pinned) writeState({ port });
       if (v) return { started: true, port, version: v.Browser, binary: bin.path, shell: bin.shell, noSandbox: sandboxOff };
       if (child.exitCode !== null || child.signalCode) break;
     }
-    // The child died. If someone else grabbed the port meanwhile it was a race
-    // between sessions — try the next one. If the port is still free the binary
-    // itself is broken and more ports will not help.
-    if (!portOwner(port)) break;
+    // The child died. On a pinned port that may be a race with whoever took it;
+    // otherwise the binary itself is broken and trying again will not help.
+    if (!pinned || !(await portTaken(pinned))) break;
   }
-  throw new Error(`${bin.path} did not open a CDP port near ${home} — is it a Chromium binary?`);
+  throw new Error(`${bin.path} did not open a CDP port — is it a Chromium binary?`);
 };
 
 /**
@@ -249,11 +291,29 @@ const pageTarget = async (port) => {
   return cdpHttp(port, '/json/new?about=blank', { method: 'PUT' });
 };
 
+/** Puts back what `putToSleep` (rest.mjs) saved, on the browser that replaced it. */
+const wake = async (cdp, asleep, restore) => {
+  const cookies = takeSleepCookies(ROOT);
+  if (cookies.length) await cdp.send('Network.setCookies', { cookies }).catch(() => note('the session cookies saved before the sleep could not be restored'));
+  writeState({ asleep: null });
+  if (!restore || !asleep.url) return;
+  const loaded = cdp.once('Page.loadEventFired', { timeout: 15000 }).catch(() => null);
+  const nav = await cdp.send('Page.navigate', { url: asleep.url }).catch((err) => ({ errorText: err.message }));
+  if (!nav.errorText) await loaded;
+  note(`browser was asleep (idle); reopened ${asleep.url}${nav.errorText ? ` — ${nav.errorText}` : ''} — in-page state is gone${asleep.tabs > 1 ? `, ${asleep.tabs - 1} other tab(s) closed` : ''}. --keep-awake prevents it`);
+};
+
 /**
  * Brings up the browser, attaches, and restores the state CDP drops when the
  * previous CLI process detached: the viewport override and the log collector.
  */
 const attachPage = async (port) => {
+  const { frozen } = readState();
+  if (frozen) {
+    await thawPages(port).catch(() => {});
+    writeState({ frozen: false });
+    if (frozen === true) note(`page was paused after ${FREEZE_S}s idle, now resumed (timers and rAF stood still) — --keep-awake prevents it`);
+  }
   const target = await pageTarget(port);
   const cdp = await CDP.attach(target.webSocketDebuggerUrl);
   try {
@@ -276,8 +336,12 @@ const attachPage = async (port) => {
   return { cdp, target };
 };
 
-export const connect = async ({ headed = false } = {}) => {
-  const launched = await launch({ headed });
+/**
+ * `restore: false` is for commands that navigate anyway: a session that was
+ * asleep gets its cookies back, but not the page the command would replace.
+ */
+export const connect = async ({ headed = false, restore = true } = {}) => {
+  let launched = await launch({ headed });
   let attached;
   try {
     attached = await attachPage(launched.port);
@@ -288,19 +352,35 @@ export const connect = async ({ headed = false } = {}) => {
     if (!launched.started || launched.noSandbox || !/CDP socket/.test(err.message)) throw err;
     const keep = readState();
     await shutdown();
-    if (keep.port) writeState({ port: keep.port });
-    const retry = await launch({ headed, noSandbox: true });
-    attached = await attachPage(retry.port);
+    if (keep.port) writeState({ port: keep.port, viewport: keep.viewport, asleep: keep.asleep, keepAwake: keep.keepAwake });
+    launched = await launch({ headed, noSandbox: true });
+    attached = await attachPage(launched.port);
   }
   const { cdp, target } = attached;
-  await cdp.send('Runtime.enable');
-
   const state = readState();
-  const vp = state.viewport || { width: 1280, height: 800, dpr: 1 };
+  const vp = state.viewport || DEFAULT_VIEWPORT;
+  // Setup goes out in one burst: CDP runs a session's commands in order, so
+  // only the last reply is worth waiting for.
+  const setup = [];
+  const put = (method, params) => { const p = cdp.send(method, params); p.catch(() => {}); setup.push(p); };
+  // The console history of a page nobody was attached to pins every object it
+  // logged; browsin never reads it (the in-page buffer has the text).
+  cdp.send('Runtime.discardConsoleEntries').catch(() => {});
+  put('Runtime.enable');
   // A real window sizes itself; forcing the headless viewport on it clips the
   // login page the user has to fill in.
   if (!headed) {
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
+    // The override below lasts as long as this connection. With the window itself
+    // at the viewport's size, attaching and detaching stop resizing the page —
+    // which made a game reallocate its canvas twice per command.
+    if (state.headlessShell && state.win !== sizeOf(vp)) {
+      const { windowId } = await cdp.send('Browser.getWindowForTarget').catch(() => ({}));
+      if (windowId) {
+        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { width: vp.width, height: vp.height } })
+          .then(() => writeState({ win: sizeOf(vp) })).catch(() => {});
+      }
+    }
+    put('Emulation.setDeviceMetricsOverride', {
       width: vp.width,
       height: vp.height,
       deviceScaleFactor: vp.dpr,
@@ -308,20 +388,16 @@ export const connect = async ({ headed = false } = {}) => {
     });
   }
 
-  // Replace the previous registration instead of stacking one per invocation.
-  for (const id of state.injectedIds || []) {
-    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: id }).catch(() => {});
-  }
-  const injectedIds = [];
-  for (const source of [COLLECTOR, QUERY, GLHOOK]) {
-    const { identifier } = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source });
-    injectedIds.push(identifier);
-  }
+  // Registrations die with the connection, so there is never an old one to remove.
+  const hooks = [COLLECTOR, QUERY, GLHOOK].join(';\n');
+  put('Page.addScriptToEvaluateOnNewDocument', { source: hooks });
+  await Promise.all(setup);
   // lastUsed is what the GC's idle TTL reads — every command is activity.
-  writeState({ injectedIds, lastUsed: Date.now() });
+  const awake = envFlag('BROWSIN_KEEP_AWAKE');
+  writeState({ lastUsed: Date.now(), ...(awake === null ? {} : { keepAwake: awake }) });
 
   // The document already loaded is not covered by the hook above.
-  for (const source of [COLLECTOR, QUERY, GLHOOK]) await cdp.eval(source).catch(() => {});
+  await cdp.eval(`${hooks};0`).catch(() => {});
 
   // An unanswered confirm()/alert() blocks the renderer forever, and a headless
   // browser has nobody to click it. Always answer, and record that we did.
@@ -331,6 +407,8 @@ export const connect = async ({ headed = false } = {}) => {
     dialogs.push(`${m.params.type}: ${m.params.message}`);
     cdp.send('Page.handleJavaScriptDialog', { accept: true, promptText: '' }).catch(() => {});
   });
+
+  if (state.asleep) await wake(cdp, state.asleep, restore);
 
   return { cdp, target, viewport: vp, dialogs };
 };
@@ -362,33 +440,35 @@ export const shutdown = async () => {
   if (isAlive(pid)) {
     try { process.kill(pid, 'SIGTERM'); killed = true; } catch { /* raced */ }
   }
-  await sleep(300);
-  if (isAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  // Long enough for Chrome to flush the profile (a login's cookies) when busy.
+  if (pid && !(await waitExit(pid, 3000))) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } await waitExit(pid, 1000); }
   rmSync(STATE_FILE, { force: true });
+  takeSleepCookies(ROOT);
   return killed;
 };
 
 /** `down --all`: every session's browser, not just ours. Returns session names. */
 export const shutdownAll = async () => {
   const victims = [];
+  const pids = [];
   for (const s of listSessions()) {
     const pid = s.alive ? s.pid : (s.state?.port ? portOwner(s.state.port) : null);
     if (pid && isAlive(pid)) {
-      try { process.kill(pid, 'SIGTERM'); victims.push(s.name); } catch { /* raced */ }
+      try { process.kill(pid, 'SIGTERM'); victims.push(s.name); pids.push(pid); } catch { /* raced */ }
     }
     rmSync(s.stateFile, { force: true });
+    takeSleepCookies(s.dir);
   }
-  await sleep(300);
-  for (const s of listSessions()) {
-    const pid = s.pid || (s.state?.port ? portOwner(s.state.port) : null);
-    if (pid && isAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  const deadline = Date.now() + 3000;
+  for (const pid of pids) {
+    if (!(await waitExit(pid, Math.max(0, deadline - Date.now())))) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
   }
   return victims;
 };
 
 export const status = async () => {
   const state = readState();
-  const port = state.port || PORT;
+  const port = homePort();
   const version = await probe(port);
   // A browser up without a pid in state is the orphan case; resolve it so the
   // report names a process the user (and `down`) can actually act on.

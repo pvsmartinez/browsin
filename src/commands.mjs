@@ -1,4 +1,4 @@
-import { existsSync, statSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import { bringToFront, cacheWanted, connect, launch, launchFlags, shutdown, shutdownAll, status as browserStatus } from './browser.mjs';
 import { ensureServe, serveInfo, stopServe } from './serve.mjs';
@@ -9,7 +9,7 @@ import { HEAVY_TIMEOUT_MS, cdpHttp } from './cdp.mjs';
 import { buildLoginNoteHtml, loginGuideLines } from './login-note.mjs';
 import { gc, listSessions } from './gc.mjs';
 import { afterAction, cancelRecording, startRecording, statusRecording, stopRecording } from './recording.mjs';
-import { readState, writeState, findBinary, SHOTS, DOWNLOADS, PROFILE, BROWSERS, BASE, ROOT, SESSION, TTL_MIN, MAX_SESSIONS, ensureDirs } from './paths.mjs';
+import { readState, writeState, findBinary, buildDir, SHOTS, DOWNLOADS, PROFILE, BROWSERS, BASE, ROOT, SESSION, TTL_MIN, MAX_SESSIONS, FREEZE_S, SLEEP_MIN, ensureDirs } from './paths.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -69,10 +69,24 @@ const drainLogs = async (cdp) => {
 
 const NOISE = /^(log|info|debug)$/;
 
+const MAX_LOG_LINES = 40;
+
+/**
+ * A game loop that throws reports the same line every frame: print a line once
+ * with its count, and stop at a screenful unless `--all`.
+ */
 const renderLogs = (logs, { all = false } = {}) => {
   const shown = all ? logs : logs.filter((l) => !NOISE.test(l.kind));
   const hidden = logs.length - shown.length;
-  const lines = shown.map((l) => `  [${l.kind}] ${l.msg}`);
+  const count = new Map();
+  for (const l of shown) {
+    const line = `  [${l.kind}] ${l.msg}`;
+    count.set(line, (count.get(line) || 0) + 1);
+  }
+  let lines = [...count].map(([line, n]) => (n > 1 ? `${line}  ×${n}` : line));
+  if (!all && lines.length > MAX_LOG_LINES) {
+    lines = [...lines.slice(0, MAX_LOG_LINES), `  (+${lines.length - MAX_LOG_LINES} more distinct — browsin logs --all)`];
+  }
   if (hidden > 0) lines.push(`  (+${hidden} log/info/debug — browsin logs --all)`);
   return lines;
 };
@@ -87,12 +101,18 @@ const logSummary = (logs) => {
 
 const waitForExpression = async (cdp, expr, timeout) => {
   const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
+  for (let pause = 20; Date.now() < deadline; pause = Math.min(100, pause * 2)) {
     const ok = await cdp.eval(`!!(${expr})`).catch(() => false);
     if (ok) return true;
-    await sleep(100);
+    await sleep(pause);
   }
   return false;
+};
+
+/** `--settle ms`: extra time for an animation or a late render, on any command that acts. */
+const settleArg = async (args, fallback = 0) => {
+  const ms = args.settle === undefined ? fallback : parseMs(args.settle, '--settle');
+  if (ms) await sleep(ms);
 };
 
 /**
@@ -413,10 +433,11 @@ const dialogLines = (dialogs) => dialogs.map((d) => `dial  auto-accepted ${d}`);
 export const cmdOpen = async (args) => {
   const url = await resolveNav(args._[0]);
   if (!url) throw new Error('usage: browsin open <url|file>');
-  const { cdp, viewport, dialogs } = await connect();
+  const { cdp, viewport, dialogs } = await connect({ restore: false });
   const stopLogs = await recordLogs(cdp, { navigation: true });
   const stopNet = await recordNetwork(cdp);
   const notes = await navigate(cdp, url, { waitExpr: args.wait, timeout: Number(args.timeout || 15000), noWait: !!args['no-wait'] });
+  await settleArg(args);
   const head = await pageHead(cdp);
   const logs = await stopLogs();
   const net = stopNet();
@@ -547,7 +568,7 @@ export const cmdCheck = async (args) => {
   const json = !!args.json;
   const t0 = Date.now();
 
-  const { cdp, viewport, dialogs } = await connect();
+  const { cdp, viewport, dialogs } = await connect({ restore: false });
   // What the previous page left undrained is not this route's problem.
   const stopLogs = await recordLogs(cdp, { navigation: true });
   const stopNet = await recordNetwork(cdp);
@@ -585,6 +606,12 @@ export const cmdCheck = async (args) => {
     emptyBody: document.body ? document.body.innerText.trim().length === 0 && !document.querySelector('canvas') : true
   })`));
   await afterAction(cdp);
+  let shot = null;
+  let snapText = null;
+  if (!args['no-snap']) {
+    shot = join(SHOTS, `${shotName(args.name, 'check')}.png`);
+    snapText = await capture(cdp, viewport, { clip: args.clip, full: args.full, o: shot, dpr: args.dpr });
+  }
   cdp.close();
 
   const v = gateVerdict({ logs, net, waitOk: notes.waitOk, failOn, ignore });
@@ -593,13 +620,6 @@ export const cmdCheck = async (args) => {
   if (stats.emptyBody) warnings.push('body renders no text');
   if (stats.overflowX) warnings.push('horizontal overflow at this viewport');
   if (glWarn) warnings.push(glWarn.replace(/^warn  /, ''));
-
-  let shot = null;
-  let snapText = null;
-  if (!args['no-snap']) {
-    shot = join(SHOTS, `${shotName(args.name, 'check')}.png`);
-    snapText = await cmdSnap({ _: [], clip: args.clip, full: args.full, o: shot, dpr: args.dpr });
-  }
 
   if (json) {
     return { out: JSON.stringify({ ok: v.ok, target: url, url: head.url, title: head.title, failOn: v.counted,
@@ -635,6 +655,7 @@ export const cmdReload = async (args) => {
   await loaded;
   await waitForExpression(cdp, 'document.readyState === "complete"', 3000);
   const waited = args.wait ? await waitNotes(cdp, args.wait, Number(args.timeout || 15000)) : [];
+  await settleArg(args);
   await settle(cdp);
   const head = await pageHead(cdp);
   const logs = await stopLogs();
@@ -760,28 +781,77 @@ export const cmdText = async (args) => {
 };
 
 export const cmdJs = async (args) => {
-  const expr = args._.join(' ');
-  if (!expr) throw new Error("usage: browsin js '<expression>'");
+  // `js -` reads the script from stdin: a heredoc needs no shell quoting.
+  const fromStdin = args._.length === 1 && args._[0] === '-';
+  const expr = args.file ? readFileSync(String(args.file), 'utf8') : fromStdin ? readFileSync(0, 'utf8') : args._.join(' ');
+  if (!expr.trim()) throw new Error("usage: browsin js '<expression>' | js - < script.js | js --file script.js  [--timeout ms] [--limit chars]");
+  const timeout = args.timeout === undefined ? undefined : parseMs(args.timeout, '--timeout');
   const { cdp } = await connect();
   const stopLogs = await recordLogs(cdp);
   let value;
   try {
-    value = await cdp.eval(expr);
+    value = await cdp.evalRepl(expr, { timeout });
   } catch (err) {
+    if (/Inspected target navigated or closed|Execution context was destroyed|Cannot find context/i.test(err.message)) {
+      // The expression ran and took the page elsewhere (`location.href = …`,
+      // a submit): that is an outcome, not a protocol failure.
+      await waitForExpression(cdp, 'document.readyState === "complete"', 5000);
+      value = `(page navigated → ${(await pageHead(cdp)).url})`;
+    } else
     // An expression that returns a Window, a DOM node or a circular object ran
     // fine, but returnByValue cannot ship it over CDP. Report that instead of a
     // protocol error the agent cannot act on — and do NOT re-evaluate (side
     // effects like window.open must happen once).
     if (/Object reference chain is too long|Could not be cloned|Return value|not serializable/i.test(err.message)) {
       value = '(valor não serializável — a expressão rodou; retorne um primitivo ou use `void`)';
+    } else if (/^ReferenceError: \S+ is not defined/.test(err.message)) {
+      throw new Error(`${err.message}\nhint  names inside a <script type="module"> or a bundle are not global — expose it (window.x = x) or import() the module`);
     } else throw err;
   }
   const logs = await stopLogs();
   await afterAction(cdp);
   cdp.close();
-  const out = [typeof value === 'string' ? value : JSON.stringify(value, null, 2)];
+  // One line: a list of numbers printed one per line cost three times the tokens.
+  let text = typeof value === 'string' ? value : JSON.stringify(value);
+  const limit = Number(args.limit || 0);
+  if (limit > 0 && text?.length > limit) text = `${text.slice(0, limit)} … (${text.length - limit} more chars)`;
+  const out = [text];
   if (logs.length) out.push('--- logs ---', ...renderLogs(logs, { all: true }));
   return out.join('\n');
+};
+
+/**
+ * `browsin wait <ms | 'text=…' | selector | js expression>` — for time that has to
+ * pass between two commands. Unlike a shell `sleep` it ends as soon as the
+ * condition holds, fails (exit 1) when it never does, and reports what the page
+ * logged meanwhile.
+ */
+export const cmdWait = async (args) => {
+  const what = args._.join(' ').trim();
+  if (!what) throw new Error("usage: browsin wait <ms | 'text=Foo' | '#selector' | '<js expression>'> [--timeout ms]");
+  const timeout = args.timeout === undefined ? 15000 : parseMs(args.timeout, '--timeout');
+  const { cdp, dialogs } = await connect();
+  const stopLogs = await recordLogs(cdp);
+  const t0 = Date.now();
+  let ok = true;
+  if (/^\d+$/.test(what)) await sleep(Number(what));
+  else {
+    const isSelector = /^(text=|#[\w-]|\.[a-z_-]|\[[\w-]+[\]=~^$*|])/i.test(what);
+    const expr = isSelector ? `(() => { const q = window.__bq(${JSON.stringify(what)}); return q.visibleMatches > 0; })()` : what;
+    ok = await waitForExpression(cdp, expr, timeout);
+    if (!ok && !isSelector) {
+      // A typo in the expression looks exactly like "not yet": say which.
+      const why = await cdp.eval(`(() => { try { return String(${expr}); } catch (e) { return 'throws ' + e; } })()`).catch((e) => e.message.split('\n')[0]);
+      cdp.close();
+      throw new Error(`never became true in ${timeout}ms: ${what} (now: ${String(why).slice(0, 200)})`);
+    }
+  }
+  await settle(cdp);
+  const logs = await stopLogs();
+  await afterAction(cdp);
+  cdp.close();
+  if (!ok) throw new Error(`not visible after ${timeout}ms: ${what}`);
+  return [`wait  ok after ${Date.now() - t0}ms`, ...dialogLines(dialogs), ...renderLogs(logs)].join('\n');
 };
 
 /**
@@ -800,7 +870,7 @@ export const cmdLogs = async (args) => {
 
 export const cmdNetwork = async (args) => {
   const url = args._[0] ? resolveTarget(args._[0]) : null;
-  const { cdp } = await connect();
+  const { cdp } = await connect({ restore: !url });
   const stopNet = await recordNetwork(cdp);
   if (url) await navigate(cdp, url, { waitExpr: args.wait, timeout: Number(args.timeout || 15000), noWait: !!args['no-wait'] });
   else await cmdReloadInline(cdp, args);
@@ -822,6 +892,17 @@ const cmdReloadInline = async (cdp, args) => {
 
 export const cmdSnap = async (args) => {
   const { cdp, viewport } = await connect();
+  if (args.wait) {
+    const missed = await waitNotes(cdp, args.wait, Number(args.timeout || 5000));
+    await settle(cdp);
+    if (missed.length) process.stderr.write(`${missed[0]}\n`);
+  }
+  await settleArg(args);
+  try { return await capture(cdp, viewport, args); } finally { cdp.close(); }
+};
+
+/** One screenshot on an open connection: `snap`, and the last step of `check`. */
+const capture = async (cdp, viewport, args) => {
   // Output density, defaulting to 1 to keep the image cheap in tokens. CDP
   // multiplies clip.scale by the emulated deviceScaleFactor, so divide it back
   // out: asking for 1x on a @2x mobile viewport must not yield a 4x image.
@@ -838,7 +919,7 @@ export const cmdSnap = async (args) => {
 
   if (args.clip) {
     const box = await findEl(cdp, args.clip, { nth: Number(args.nth || 0), scroll: true });
-    if (box.w < 1 || box.h < 1) { cdp.close(); throw new Error(`--clip element has no size: ${args.clip}`); }
+    if (box.w < 1 || box.h < 1) { throw new Error(`--clip element has no size: ${args.clip}`); }
     const pad = Number(args.pad || 0);
     params.clip = { x: box.docX - box.w / 2 - pad, y: box.docY - box.h / 2 - pad,
       width: box.w + pad * 2, height: box.h + pad * 2, scale };
@@ -858,7 +939,6 @@ export const cmdSnap = async (args) => {
   const ext = args.jpeg ? 'jpg' : 'png';
   const out = args.o || args.out || join(SHOTS, `${shotName(args.name, 'shot')}.${ext}`);
   writeFileSync(out, buf);
-  cdp.close();
 
   // JPEG has no cheap header to read, so fall back to the clip we asked for.
   const dims = args.jpeg
@@ -876,7 +956,7 @@ export const cmdSnap = async (args) => {
  */
 export const cmdPdf = async (args) => {
   const target = args._[0] ? resolveTarget(args._[0]) : null;
-  const { cdp, dialogs } = await connect();
+  const { cdp, dialogs } = await connect({ restore: !target });
   const stopLogs = await recordLogs(cdp, { navigation: !!target });
   if (target) await navigate(cdp, target, { waitExpr: args.wait, timeout: Number(args.timeout || 20000), noWait: !!args['no-wait'] });
 
@@ -935,7 +1015,8 @@ export const cmdClick = async (args) => {
   await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...base });
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...base });
 
-  const waited = args.wait ? await waitNotes(cdp, args.wait, Number(args.timeout || 5000)) : (await sleep(250), []);
+  const waited = args.wait ? await waitNotes(cdp, args.wait, Number(args.timeout || 5000)) : (await settleArg(args, 250), []);
+  if (args.wait) await settleArg(args);
   await settle(cdp);
   const head = await pageHead(cdp);
   const logs = await stopLogs();
@@ -1024,7 +1105,8 @@ export const cmdKey = async (args) => {
     await cdp.eval(`(() => { const q = window.__bq(${JSON.stringify(args.on)}); if (q.el) q.el.focus(); })()`);
   }
   await pressKey(cdp, key, args.mod);
-  const waited = args.wait ? await waitNotes(cdp, args.wait, Number(args.timeout || 5000)) : (await sleep(200), []);
+  const waited = args.wait ? await waitNotes(cdp, args.wait, Number(args.timeout || 5000)) : (await settleArg(args, 200), []);
+  if (args.wait) await settleArg(args);
   await settle(cdp);
   const head = await pageHead(cdp);
   const logs = await stopLogs();
@@ -1178,7 +1260,10 @@ export const cmdStatus = async () => {
   const doc = cmdDoctor();
   const others = listSessions().filter((x) => x.alive && x.name !== s.session).map((x) => x.name);
   const sessLine = `sess  ${s.session}${others.length ? ` · também vivas: ${others.join(', ')}` : ''}`;
-  if (!s.up) return [`down  no browser running`, sessLine, doc].join('\n');
+  if (!s.up) {
+    const zz = s.asleep ? [`zzz   asleep since idle — the next command reopens ${s.asleep.url || 'a blank page'}`] : [];
+    return [`down  no browser running`, ...zz, sessLine, doc].join('\n');
+  }
   const vp = s.viewport || { width: 1280, height: 800, dpr: 1 };
   // An adopted browser (state.json gone, browser alive) knows its pid from the
   // OS but not which binary started it — say so instead of printing `undefined`.
@@ -1190,6 +1275,7 @@ export const cmdStatus = async () => {
     `bin   ${bin}`,
     `view  ${vp.width}x${vp.height} @${vp.dpr}x`,
     flagsLine(s.pid),
+    `rest  ${s.keepAwake ? 'off (--keep-awake)' : `${s.frozen === true ? 'paused now · ' : ''}pause after ${FREEZE_S}s idle · sleep after ${SLEEP_MIN} min`}`,
     `prof  ${PROFILE} (cookies persist until --fresh, the idle TTL or the session cap)`,
     doc].join('\n');
 };
@@ -1204,7 +1290,8 @@ export const cmdDoctor = () => {
   let headless;
   try { headless = findBinary(); } catch (err) { return `ERR   ${err.message}`; }
   const headed = (() => { try { return findBinary({ needsWindow: true }); } catch { return null; } })();
-  lines.push(`brow  ${BROWSERS}${existsSync(BROWSERS) ? '' : ' (missing)'}`);
+  const versions = ['headless-shell', 'chromium'].map((k) => [k, /-([\d.]+)$/.exec(buildDir(k))?.[1]]).filter(([, v]) => v);
+  lines.push(`brow  ${BROWSERS}${existsSync(BROWSERS) ? '' : ' (missing)'}${versions.map(([k, v]) => ` · ${k} ${v}`).join('')}`);
   lines.push(`  headless  ${headless.path}${headless.shell ? '' : ' — NOT the headless shell'}`);
   lines.push(`  login     ${headed ? headed.path : 'unavailable'}`);
   if (headless.fallback || headed?.fallback) {
@@ -1378,7 +1465,7 @@ export const cmdLogin = async (args) => {
   const state = readState();
   if (!state.headed) await shutdown();
   await launch({ headed: true });
-  const { cdp } = await connect({ headed: true });
+  const { cdp } = await connect({ headed: true, restore: !url && !note });
   // With --note the visible window opens on a plain interstitial explaining to
   // the human why it just appeared; "Continue" then takes the tab to the URL.
   const start = note
@@ -1428,7 +1515,7 @@ export const cmdPerf = async (args) => {
   const seconds = args.seconds === undefined ? 5 : Number(args.seconds);
   if (!(seconds > 0 && seconds <= 120)) throw new Error('--seconds must be between 0 and 120');
   const url = args._[0] ? await resolveNav(args._[0]) : null;
-  const { cdp } = await connect();
+  const { cdp } = await connect({ restore: !url });
   try {
     if (url) await navigate(cdp, url, { waitExpr: args.wait, timeout: Number(args.timeout || 15000), noWait: !!args['no-wait'] });
     const traceFile = args.trace || args.o

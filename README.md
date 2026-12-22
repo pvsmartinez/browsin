@@ -34,7 +34,7 @@ aparecer na tela) com perfil descartável em `/tmp/browsin/<sessão>`, dirigido 
 ## Instalação
 
 **Requisitos: macOS (Apple Silicon ou Intel) e Node 22+.** Não há dependência de npm para
-instalar: o `WebSocket` global do Node 22 é a única coisa que um cliente CDP precisa, e os dois
+instalar: o cliente CDP são duas conexões `net` escritas à mão (`src/ws.mjs`, `cdpHttp`), e os dois
 Chromium vêm direto do CDN Chrome-for-Testing do Google. O comando opcional `record stop` usa
 `ffmpeg` (`brew install ffmpeg`) para montar GIF/MP4; todo o restante funciona sem ele.
 
@@ -68,7 +68,7 @@ testado. **Windows** não é suportado.
 
 | | onde | pra quê |
 |---|---|---|
-| `headless-shell` | `<cache>/browsin/headless-shell` | o default. Sem camada de UI: **não consegue** aparecer na tela |
+| `headless-shell` | `<cache>/browsin/headless-shell-<versão>` | o default. Sem camada de UI: **não consegue** aparecer na tela |
 | `chromium` | `<cache>/browsin/chromium` | só o `login`, que precisa de janela de verdade |
 
 `<cache>` é `~/Library/Caches` no macOS e `$XDG_CACHE_HOME` (ou `~/.cache`) fora dele.
@@ -298,7 +298,20 @@ pi, um teste, um run de rascunho) sempre teve. Sessões nomeadas ganham subdiret
 
 ### E não vaza
 
-Sessão órfã é memória parada (~150 MB por browser), então `launch` roda um coletor antes de subir.
+Uma página aberta continua renderizando sem ninguém olhando: um jogo parado custa de um terço a um
+core inteiro de CPU e de 300 MB a 1 GB (a maior parte no processo de GPU, que o RSS não mostra — meça
+com `footprint`). Por isso a sessão ociosa **descansa** em dois passos (`src/rest.mjs`), pela mão do
+janitor e sob o lock da sessão:
+
+1. **pausa** (`BROWSIN_FREEZE_S`, 60 s): `Page.setWebLifecycleState: frozen`. Timers, rAF e render
+   param (CPU → ~0), DOM e estado do JS ficam. O próximo comando retoma e avisa no stderr.
+2. **sono** (`BROWSIN_SLEEP_MIN`, 20 min; 5 sob pressão de memória do macOS): o browser sai. Perfil,
+   viewport, URL e cookies de sessão ficam; o próximo comando sobe outro e reabre a URL. O estado em
+   memória da página se perde.
+
+`--keep-awake` isenta a sessão até o `down`; janela de `login` e gravação ativa nunca descansam.
+
+Sessão órfã é memória parada, então `launch` roda um coletor antes de subir.
 Sessão com browser morto é apagada; sessão ociosa há mais de `BROWSIN_TTL_MIN` (default 60 min) é
 derrubada; acima de `BROWSIN_MAX_SESSIONS` (default 8) as mais ociosas são ceifadas. `browsin gc`
 roda isso à mão e diz o que fez, e `browsin down --all` derruba todas de uma vez.
@@ -334,7 +347,8 @@ subo é `BROWSIN_ORPHAN_GRACE_S` (default 300s).
 |---|---|
 | `BROWSIN_SESSION` | namespace da sessão (default: `PI_SESSION_ID`, senão `CLAUDE_CODE_SESSION_ID`, senão `TERM_SESSION_ID`, senão `default`) |
 | `BROWSIN_DIR` | raiz (default `/tmp/browsin`); sessões nomeadas viram subdiretório, a `default` fica na raiz |
-| `BROWSIN_PORT` | porta fixa (default: 9377 + hash da sessão) |
+| `BROWSIN_PORT` | porta fixa (default: o Chrome escolhe uma livre; `state.json` guarda qual) |
+| `BROWSIN_FREEZE_S` · `BROWSIN_SLEEP_MIN` | descanso da sessão ociosa: pausa a página (60) · encerra o browser (20). `0` desliga |
 | `BROWSIN_GPU` (1/0) · `BROWSIN_GPU_FLAGS` | GPU (default on no macOS) e as flags exatas quando ligada |
 | `BROWSIN_AUDIO=1` · `BROWSIN_CACHE=1` | som ligado · cache HTTP ligado (default: mudo, sem cache) |
 | `BROWSIN_TTL_MIN` · `BROWSIN_MAX_SESSIONS` | coleta: ociosidade e teto de sessões vivas |

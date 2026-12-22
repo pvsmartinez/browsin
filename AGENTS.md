@@ -6,11 +6,12 @@ mexer** — ela tem os comandos, as receitas e as armadilhas.
 - Código: `bin/browsin` (CLI), `src/` — `cdp` (cliente WebSocket), `browser` (lançar/adotar/matar),
   `gc` (ceifa sessões mortas/ociosas), `collector` (console/erro dentro da página), `query`
   (seletores + snapshot), `commands`, `paths`.
-- Node puro, **zero dependência** — não adicione nenhuma. O `WebSocket` global do Node 22+ é a
-  única coisa que um cliente CDP precisa, e o valor da ferramenta é justamente não pesar.
+- Node puro, **zero dependência** — não adicione nenhuma. O cliente CDP fala WebSocket e
+  HTTP direto sobre `net`, e o valor da ferramenta é justamente não pesar.
 - **Uma sessão, um browser.** `BROWSIN_SESSION` > `PI_SESSION_ID` > `TERM_SESSION_ID` > `default`
-  escolhe o namespace; cada um tem `profile`, `state.json`, `shots/` e uma porta próprios (9377 +
-  hash, com salto se colidir). A `default` fica no layout plano (`BROWSIN_DIR/profile`), porque um `BROWSIN_DIR`
+  escolhe o namespace; cada um tem `profile`, `state.json`, `shots/` e uma porta próprios. A porta é
+  escolhida pelo Chrome (`--remote-debugging-port=0`) e lida do `DevToolsActivePort` do **nosso** perfil:
+  com porta escolhida por nós, duas sessões subindo juntas viam a mesma livre e uma lia a página da outra. A `default` fica no layout plano (`BROWSIN_DIR/profile`), porque um `BROWSIN_DIR`
   explícito já é namespace do chamador — o kit do pi isola cada run assim, e a limpeza dele lê
   `<dir>/state.json`. Foi o que tirou duas IAs do mesmo browser: antes eram porta fixa, aba única e
   `state.json` compartilhado. O `gc` roda no topo de `launch` e o TTL (60 min) é o preço de não
@@ -43,7 +44,14 @@ mexer** — ela tem os comandos, as receitas e as armadilhas.
   `pageTarget`; sem pin, segue a primeira aba. `gc` também varre bases irmãos `browsin*` (dirs
   por-run do kit, testes) e mata browser órfão sem state — sem apagar arquivos alheios
   (`BROWSIN_ORPHAN_GRACE_S` dá a carência, default 300s).
-- **Rode `test/suite.sh` (~260 casos) antes de dar qualquer mudança por pronta.** Ele cobre os
+- **Custo por comando é o produto.** Cada comando é um processo Node novo: não use `fetch`/`WebSocket`
+  globais (carregam o undici) nem `node:http` (~40 ms de CPU só para importar) — use `cdpHttp` e `src/ws.mjs` —, nem `ps`/`lsof` no caminho quente, nem round
+  trip em série no `connect` (vai tudo numa rajada). Meça em CPU (user+sys), não em tempo de parede: esta
+  máquina vive carregada. Memória se mede com `footprint`, não RSS.
+- **Sessão ociosa descansa** (`src/rest.mjs`): pausa (frozen) e depois sono (browser sai, URL e cookies de
+  sessão guardados). Avisos disso vão para o **stderr** — stdout é do `js`/`text`/`--json`. Um janitor de
+  versão antiga é aposentado pelo launch (`.janitor-version`): suba a versão do `package.json` a cada release.
+- **Rode `test/suite.sh` (~290 casos, 7 partes em paralelo; `test/suite.sh 4` roda uma) antes de dar qualquer mudança por pronta.** Ele cobre os
   buracos que já morderam: escala dobrada de `--dpr`, `confirm()` que trava a página, offset de
   coordenada dentro de iframe, download de blob, PDF paginado, e sessões concorrentes (isolamento,
   `gc`, órfão, cap, `down --all`).
@@ -80,7 +88,7 @@ mexer** — ela tem os comandos, as receitas e as armadilhas.
 - `skills/ui-mocks/` é a segunda skill: o ofício de mostrar uma tela antes de construí-la, usando o
   browsin. É julgamento, não procedimento — não a transforme em passo fixo. O `setup.sh` liga toda
   pasta de `skills/`.
-- Os binários são do browsin: `~/Library/Caches/browsin/{headless-shell,chromium}` (ou
+- Os binários são do browsin: `~/Library/Caches/browsin/{headless-shell,chromium}-<versão>` (ou
   `$XDG_CACHE_HOME/browsin` fora do macOS), baixados do CDN Chrome-for-Testing por
   `scripts/install-browsers.sh` — sem npm, sem Playwright. `BROWSIN_BROWSERS` aponta para outra
   pasta: é assim que a instalação limpa é testada sem mexer na oficial.

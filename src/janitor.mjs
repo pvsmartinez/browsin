@@ -1,9 +1,10 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, linkSync, appendFileSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { BASE } from './paths.mjs';
+import { BASE, FREEZE_S } from './paths.mjs';
 import { browsersOnDisk, gc, isAlive, listSessions, runsProfile, sessionProfile } from './gc.mjs';
+import { restPass } from './rest.mjs';
 
 /**
  * The GC only runs when a CLI invocation does. If the last command to launch a
@@ -12,6 +13,10 @@ import { browsersOnDisk, gc, isAlive, listSessions, runsProfile, sessionProfile 
  * up for days. This is the janitor: a detached Node process spawned by
  * `launch`, which re-runs the *same* gc() on a timer and exits by itself when
  * no managed session has a live browser.
+ *
+ * Between collections, every REST_INTERVAL_S at most, it also pauses idle pages
+ * and puts idle browsers to sleep (rest.mjs). That pass reads state files only;
+ * the `ps` sweeps stay on the slower timer.
  *
  * Constraints it lives under:
  *  - One per browsin base (state root). The lock at `<BASE>/.janitor-lock` is
@@ -35,6 +40,11 @@ const LOCK_FILE = join(BASE, '.janitor-lock');
 
 const DEFAULT_INTERVAL_S = 10 * 60; // ceiling by design: at most every 10 min
 const MAX_INTERVAL_S = 10 * 60;
+const REST_INTERVAL_S = 15;
+
+/** Which release holds the lock: an old janitor would keep old behaviour alive for days. */
+const VERSION_FILE = join(BASE, '.janitor-version');
+const VERSION = JSON.parse(readFileSync(join(import.meta.dirname, '../package.json'), 'utf8')).version;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -121,18 +131,48 @@ export const runLoop = async ({ intervalS, maxTicks = 0 } = {}) => {
   if (!acquireLock()) { log(`another janitor holds ${BASE}`); return 0; }
   const intervalMs = Math.min(Math.max(intervalS ?? DEFAULT_INTERVAL_S, 1), MAX_INTERVAL_S) * 1000;
   log(`janitor ${process.pid} on ${BASE} every ${intervalMs / 1000}s`);
-  try {
-    for (let n = 1; ; n++) {
-      let actions = [];
-      try { actions = await tick(); } catch (err) { log(`tick failed: ${err?.message ?? err}`); }
+  const restMs = Math.min(intervalMs, REST_INTERVAL_S * 1000, FREEZE_S ? Math.max(1000, FREEZE_S * 1000) : Infinity);
+  const attempt = async (what, fn) => {
+    try {
+      const actions = await fn();
       if (actions.length) log(actions.join('; '));
-      if (!hasLiveSessions()) { log('no live session remains — exiting'); return n; }
+    } catch (err) { log(`${what} failed: ${err?.message ?? err}`); }
+  };
+  try {
+    writeFileSync(VERSION_FILE, VERSION);
+    let nextGc = 0;
+    for (let n = 0; ;) {
+      // The base was wiped (`down --all --fresh`, a test): a gc would recreate it.
+      if (!existsSync(BASE)) return n;
+      const full = Date.now() >= nextGc;
+      if (full) { n++; nextGc = Date.now() + intervalMs; await attempt('tick', tick); }
+      await attempt('rest', restPass);
+      // The ps view is what decides the exit; ask it on the slow timer, or as
+      // soon as the state files say nobody is left.
+      if ((full || !listSessions().some((s) => s.alive)) && !hasLiveSessions()) { log('no live session remains — exiting'); return n; }
       if (maxTicks && n >= maxTicks) return n;
-      await sleep(intervalMs);
+      await sleep(Math.max(100, Math.min(restMs, nextGc - Date.now())));
     }
   } finally {
     releaseLock();
   }
+};
+
+/**
+ * After an upgrade the previous release's janitor still holds the base, and it
+ * only leaves when no session is live — on a busy machine, never. A newer
+ * browsin retires it (and only it: ps must show a janitor.mjs) and takes over.
+ */
+const retireOlder = (pid) => {
+  let theirs = '0';
+  try { theirs = readFileSync(VERSION_FILE, 'utf8'); } catch { /* a release that did not write one */ }
+  if (theirs.localeCompare(VERSION, 'en', { numeric: true }) >= 0) return false;
+  try {
+    const args = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    if (!/browsin.*\/janitor\.mjs(\s|$)/.test(args)) return false;
+    process.kill(pid, 'SIGTERM');
+    return true;
+  } catch { return false; }
 };
 
 /**
@@ -142,7 +182,8 @@ export const runLoop = async ({ intervalS, maxTicks = 0 } = {}) => {
  */
 export const spawnJanitor = () => {
   if (process.env.BROWSIN_JANITOR === 'off') return false;
-  if (janitorPid()) return false;
+  const holder = janitorPid();
+  if (holder && !retireOlder(holder)) return false;
   try {
     const child = spawn(process.execPath, [join(import.meta.dirname, 'janitor.mjs')], {
       // FAXINIM_DETACHED_ON_PURPOSE tells process monitors (Faxinim's orphan check) that this

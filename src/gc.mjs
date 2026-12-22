@@ -222,6 +222,11 @@ const reapForeignOrphans = async (actions) => {
   }
 };
 
+/** True when no collection swept this base in the last 5 min. Unlike sweepDue, claims nothing. */
+export const gcDue = () => {
+  try { return Date.now() - statSync(STAMP()).mtimeMs >= SWEEP_EVERY_MS; } catch { return true; }
+};
+
 /** The ps sweep is the expensive part; run it at most every 5 min unless forced. */
 const sweepDue = () => {
   try {
@@ -264,7 +269,7 @@ export const browsersOnDisk = () => {
  * Returns false when the kill was skipped (unverified) — the caller keeps the
  * session for the next run instead of killing blind.
  */
-const terminateBrowser = async (pid, profileDir) => {
+export const terminateBrowser = async (pid, profileDir) => {
   if (!isAlive(pid)) return true;
   if (!runsProfile(pid, profileDir)) return false;
   await terminate(pid);

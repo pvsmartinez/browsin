@@ -1,0 +1,116 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { CDP, cdpHttp } from './cdp.mjs';
+import { listSessions, terminateBrowser, sessionProfile } from './gc.mjs';
+import { tryAcquireAt } from './lock.mjs';
+import { FREEZE_S, SLEEP_MIN, SLEEP_PRESSURE_MIN, readStateAt, writeStateAt } from './paths.mjs';
+
+/**
+ * What an idle browser costs. A page left open keeps rendering with nobody
+ * looking: one game page burns a third to a whole CPU core and holds
+ * 300 MB–1 GB, most of it in the GPU process, and agents leave a dozen of them
+ * between commands. The janitor calls `restPass` to take that back in two steps:
+ *
+ *  1. pause  (idle > FREEZE_S) — the page is frozen (`Page.setWebLifecycleState`):
+ *     timers and rAF stop, the document and its JS state stay as they were.
+ *     It outlives the CDP connection, and the next command resumes it.
+ *  2. sleep  (idle > SLEEP_MIN, sooner under memory pressure) — the browser
+ *     exits. The profile stays; the current URL and the session cookies (which
+ *     a browser drops on exit) are saved, and the next command starts a new
+ *     browser, puts them back and reopens the URL. In-page state is lost.
+ *
+ * Both happen under the session lock, so a command never sees them midway. A
+ * visible window (login), an active recording and a `--keep-awake` session are
+ * left alone.
+ */
+
+const COOKIES = 'sleep-cookies.json';
+
+const eachPage = async (port, fn) => {
+  const pages = (await cdpHttp(port, '/json/list')).filter((t) => t.type === 'page' && !t.url.startsWith('devtools://'));
+  for (const t of pages) {
+    const cdp = await CDP.attach(t.webSocketDebuggerUrl, { timeout: 3000, sendTimeout: 5000 });
+    try { await fn(cdp, t); } finally { cdp.close(); }
+  }
+  return pages;
+};
+
+/** Stops timers, rAF and rendering of every page of the browser on `port`. */
+export const freezePages = (port) => eachPage(port, async (cdp) => {
+  // Garbage would otherwise stay allocated for as long as the page is paused.
+  await cdp.send('HeapProfiler.collectGarbage').catch(() => {});
+  await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
+});
+
+export const thawPages = (port) => eachPage(port, (cdp) => cdp.send('Page.setWebLifecycleState', { state: 'active' }));
+
+/** macOS memory pressure: 1 normal, 2 warning, 4 critical. */
+const underPressure = () => {
+  if (process.platform !== 'darwin') return false;
+  try {
+    return Number(execFileSync('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'],
+      { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] })) >= 2;
+  } catch { return false; }
+};
+
+const COOKIE_FIELDS = ['name', 'value', 'domain', 'path', 'secure', 'httpOnly', 'sameSite', 'priority', 'sourceScheme', 'sourcePort', 'partitionKey'];
+
+const putToSleep = async (s, state) => {
+  const pages = (await cdpHttp(state.port, '/json/list')).filter((t) => t.type === 'page' && !t.url.startsWith('devtools://'));
+  const page = pages.find((t) => t.id === state.targetId) || pages[0];
+  let cookies = [];
+  if (page) {
+    const cdp = await CDP.attach(page.webSocketDebuggerUrl, { timeout: 3000, sendTimeout: 5000 });
+    try {
+      cookies = (await cdp.send('Network.getAllCookies')).cookies.filter((c) => c.session)
+        .map((c) => Object.fromEntries(COOKIE_FIELDS.filter((k) => c[k] !== undefined).map((k) => [k, c[k]])));
+    } finally { cdp.close(); }
+  }
+  // Only once everything worth keeping is in hand.
+  if (!(await terminateBrowser(state.pid, sessionProfile(s)))) return false;
+  if (cookies.length) writeFileSync(join(s.dir, COOKIES), JSON.stringify(cookies), { mode: 0o600 });
+  writeStateAt(s.dir, { pid: null, frozen: false, targetId: null,
+    asleep: { url: page && page.url !== 'about:blank' ? page.url : null, tabs: pages.length, at: Date.now() } });
+  return true;
+};
+
+/** Session cookies saved by the last sleep; the file is removed as it is read. */
+export const takeSleepCookies = (dir) => {
+  const file = join(dir, COOKIES);
+  try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return []; } finally { rmSync(file, { force: true }); }
+};
+
+/** One round over the live sessions. Returns what it did, for the janitor's log. */
+export const restPass = async ({ freezeS = FREEZE_S, sleepMin = SLEEP_MIN } = {}) => {
+  const actions = [];
+  if (!freezeS && !sleepMin) return actions;
+  const idleS = (st) => (Date.now() - (st.lastUsed || Date.now())) / 1000;
+  const can = (st) => st.pid && st.port && !st.headed && !st.recording && !st.keepAwake;
+  const live = listSessions().filter((s) => s.alive && can(s.state));
+  if (!live.length) return actions;
+  let sleepS = sleepMin * 60;
+  if (sleepS > SLEEP_PRESSURE_MIN * 60 && live.some((s) => idleS(s.state) > SLEEP_PRESSURE_MIN * 60) && underPressure()) {
+    sleepS = SLEEP_PRESSURE_MIN * 60;
+  }
+  for (const s of live) {
+    const wants = (st) => (sleepS && idleS(st) > sleepS ? 'sleep' : freezeS && !st.frozen && idleS(st) > freezeS ? 'pause' : null);
+    if (!wants(s.state)) continue;
+    const release = tryAcquireAt(s.dir);
+    if (!release) continue; // a command is driving it
+    try {
+      // Re-read under the lock: a command may have come and gone meanwhile.
+      const st = readStateAt(s.dir);
+      const what = can(st) ? wants(st) : null;
+      if (what === 'sleep' && (await putToSleep(s, st))) actions.push(`sleep ${s.name} (idle ${Math.round(idleS(st) / 60)} min)`);
+      else if (what === 'pause') {
+        await freezePages(st.port);
+        writeStateAt(s.dir, { frozen: true });
+        actions.push(`pause ${s.name} (idle ${Math.round(idleS(st))}s)`);
+      }
+    } catch (err) {
+      actions.push(`rest ${s.name} failed: ${err.message}`);
+    } finally { release(); }
+  }
+  return actions;
+};

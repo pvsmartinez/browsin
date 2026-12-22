@@ -48,7 +48,23 @@ t() { # t <nome> <regex esperado> <comando...>
 }
 
 browsin down >/dev/null 2>&1
+sess() { local s="$1"; shift; BROWSIN_SESSION="$s" browsin "$@"; }
+pi_sess() { local i="$1"; shift; BROWSIN_DIR= PI_SESSION_ID="$i" browsin "$@"; }
 
+# Seven independent parts, each with its own BROWSIN_DIR: `suite.sh` runs them side by
+# side, `suite.sh 4` runs one. Inside a part the order matters.
+if [ -z "${1:-}" ]; then
+  LOGS="$(mktemp -d /tmp/suite-logs.XXXXXX)"; CODE=0; PIDS=()
+  for n in 1 2 3 4 5 6 7; do bash "$HERE/suite.sh" $n > "$LOGS/$n" 2>&1 & PIDS+=($!); done
+  for p in "${PIDS[@]}"; do wait "$p" || CODE=1; done
+  cat "$LOGS"/*
+  echo; echo "TOTAL: $(cat "$LOGS"/* | grep -c "^  ok ") ok, $(cat "$LOGS"/* | grep -c "^  FAIL ") falhas"
+  grep -h "^falharam" "$LOGS"/*; rm -rf "$LOGS"; exit $CODE
+fi
+part() { [ "$PART" = "$1" ]; }
+PART="$1"
+
+if part 1; then
 echo "— navegação e diagnóstico —"
 browsin viewport laptop >/dev/null
 t "check acha console/rede/recurso/overflow" 'horizontal overflow' browsin check $SP/basic.html --no-snap
@@ -177,6 +193,10 @@ t "reload diz que ignorou o cache"              '\(cache bypassed\)'    browsin 
 browsin open $SP/basic.html >/dev/null   # os casos seguintes partem dela
 kill $GATE_PID 2>/dev/null; wait $GATE_PID 2>/dev/null
 
+fi # part 1
+
+if part 2; then
+browsin open $SP/basic.html >/dev/null
 echo "— entender a tela —"
 t "snapshot lista controles"      '\[button\]'                browsin snapshot
 t "snapshot desambigua"           'input\[type="text"\]|--nth' browsin snapshot
@@ -358,6 +378,10 @@ t "down cancela gravação"   'active recording canceled' browsin down
 t "gravação caiu com down"  'not recording'       browsin record status
 t "status com browser off"  'no browser running' browsin status
 
+fi # part 2
+
+if part 3; then
+browsin open $SP/basic.html >/dev/null
 echo "— jogo web (serve, cache, gpu, áudio, perf) —"
 # A cor do pixel (0,0) de um PNG, sem biblioteca: na linha 0 todo filtro PNG deixa
 # o primeiro pixel cru, então basta inflar o IDAT e ler os bytes 1..3.
@@ -438,11 +462,12 @@ rm -f "$BROWSIN_DIR/serve.json"
 for _ in $(seq 1 30); do kill -0 "$SPID" 2>/dev/null || break; sleep 0.1; done
 t "sem serve.json o servidor sai sozinho" '^gone$' bash -c "kill -0 $SPID 2>/dev/null && echo alive || echo gone"
 
+fi # part 3
+
+if part 4; then
 echo "— sessões e concorrência —"
-sess() { local s="$1"; shift; BROWSIN_SESSION="$s" browsin "$@"; }
 # Auto-namespacing por PI_SESSION_ID só vale sem BROWSIN_DIR explícito (quem passa
 # o dir é dono do namespace) — por isso o status roda no BASE real, sem lançar nada.
-pi_sess() { local i="$1"; shift; BROWSIN_DIR= PI_SESSION_ID="$i" browsin "$@"; }
 
 t "sessão A sobe isolada"         'open '              sess suite-a open $SP/basic.html
 t "sessão B não vê a A"           'no browser running' sess suite-b status
@@ -616,6 +641,9 @@ sess suite-a open $SP/basic.html >/dev/null 2>&1
 gc_cap() { BROWSIN_MAX_SESSIONS=1 browsin gc; }
 t "cap de sessões ceifa a mais antiga" 'acima do cap' gc_cap
 
+fi # part 4
+
+if part 5; then
 echo "— abas —"
 browsin open $SP/basic.html >/dev/null
 # Espera a aba existir (condição, limitada), não um tempo fixo.
@@ -700,6 +728,9 @@ if command -v sandbox-exec >/dev/null; then
   sess suite-nsb down >/dev/null 2>&1
 fi
 
+fi # part 5
+
+if part 6; then
 echo "— down --all —"
 sess suite-a open $SP/basic.html >/dev/null 2>&1
 t "down --all derruba todas"      'all sessions'      browsin down --all
@@ -813,6 +844,95 @@ if [ "$SETUP_CODE2" = 0 ] && links_ok && [ "$(git -C "$REPO" status --porcelain)
 else FAIL=$((FAIL+1)); FAILED+=("setup idempotente"); printf '  FAIL segunda rodada (exit %s) ou árvore mudou\n' "$SETUP_CODE2"; fi
 tx "setup: flag desconhecida sai 2" 2 'flag desconhecida' bash "$REPO/scripts/setup.sh" --banana
 rm -rf "$ST"
+
+fi # part 6
+
+if part 7; then
+echo "— repouso (pausa e sono da sessão ociosa) —"
+# O janitor roda aqui uma vez por caso, com os limites encurtados; a página
+# conta o tempo sozinha, então "parou" é medido na página, não no state.json.
+rest_pass() { env "$@" BROWSIN_TTL_MIN=60 node "$HERE/../src/janitor.mjs" --max-ticks 1; }
+idle_for() { node -e 'const f=process.argv[1],fs=require("fs"),s=JSON.parse(fs.readFileSync(f));s.lastUsed=Date.now()-process.argv[2]*1000;fs.writeFileSync(f,JSON.stringify(s))' "$BROWSIN_DIR/$1/state.json" "$2"; }
+state_of() { node -p 'JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1])))' "$BROWSIN_DIR/$1/state.json"; }
+sess suite-rest open "$SP/ticker.html" >/dev/null 2>&1
+rest_pass BROWSIN_FREEZE_S=600 BROWSIN_SLEEP_MIN=0
+tnot "sessão em uso não é pausada" '"frozen":true' state_of suite-rest
+idle_for suite-rest 30
+rest_pass BROWSIN_FREEZE_S=10 BROWSIN_SLEEP_MIN=0
+t "página ociosa é pausada" '"frozen":true' state_of suite-rest
+t "status diz que está pausada" 'paused now' sess suite-rest status
+sleep 2
+REST_OUT=$(sess suite-rest js '[maxGap > 1500, ticks > 0, window.mark = 7].join()' 2>&1)
+t "retomada avisa" 'note  page was paused' echo "$REST_OUT"
+t "o estado da página sobrevive à pausa" '^7$' sess suite-rest js 'window.mark'
+sess suite-rest wait 'maxGap > 1500' >/dev/null 2>&1
+t "os timers pararam durante a pausa e voltaram" '^true$' sess suite-rest js 'maxGap > 1500'
+t "segunda vez não avisa de novo" '^7$' sess suite-rest js 'window.mark'
+sess suite-rest --keep-awake js 1 >/dev/null; idle_for suite-rest 9000
+rest_pass BROWSIN_FREEZE_S=10 BROWSIN_SLEEP_MIN=10 BROWSIN_TTL_MIN=600
+tnot "--keep-awake não é pausada nem dorme" '"frozen":true|"asleep"' state_of suite-rest
+sess suite-rest down >/dev/null
+# Sono: o browser sai, a URL e o cookie de sessão (que morre com o browser) voltam.
+node -e 'const h=require("http");h.createServer((q,r)=>{r.setHeader("content-type","text/html");if(q.url==="/in")r.setHeader("set-cookie","sid=abc; HttpOnly");r.end("<title>c</title><p>cookie="+(q.headers.cookie||"nenhum")+"</p>")}).listen(0,"127.0.0.1",function(){console.log(this.address().port)})' > "$BROWSIN_DIR/ck" & CKPID=$!
+for _ in $(seq 1 50); do [ -s "$BROWSIN_DIR/ck" ] && break; sleep 0.1; done
+CK="http://127.0.0.1:$(cat "$BROWSIN_DIR/ck")"
+sess suite-zzz open "$CK/in" >/dev/null 2>&1; sess suite-zzz open "$CK/dentro" >/dev/null 2>&1
+sess suite-zzz viewport 700x600 >/dev/null
+ZPID=$(sess suite-zzz status | grep -oE 'pid [0-9]+' | grep -oE '[0-9]+')
+idle_for suite-zzz 1800
+rest_pass BROWSIN_SLEEP_MIN=20
+t "browser ocioso sai" '^morto$' bash -c "kill -0 $ZPID 2>/dev/null && echo vivo || echo morto"
+t "status diz que dorme" 'zzz   asleep.*/dentro' sess suite-zzz status
+ZOUT=$(sess suite-zzz text 2>&1)
+t "acordar reabre a URL com o cookie de sessão" 'cookie=sid=abc' echo "$ZOUT"
+t "acordar avisa" 'note  browser was asleep' echo "$ZOUT"
+t "acordar mantém o viewport" '^700$' sess suite-zzz js 'innerWidth'
+if [ ! -e "$BROWSIN_DIR/suite-zzz/sleep-cookies.json" ]; then PASS=$((PASS+1)); printf '  ok   %s\n' "cookies salvos somem do disco ao acordar"
+else FAIL=$((FAIL+1)); FAILED+=("cookies salvos somem do disco"); printf '  FAIL %s\n' "cookies salvos somem do disco"; fi
+browsin open "$CK/in" >/dev/null 2>&1; browsin js 'document.cookie = "fica=1; max-age=9999"; 1' >/dev/null; browsin down >/dev/null
+browsin open "$CK/dentro" >/dev/null 2>&1
+t "cookie persistente sobrevive ao down" 'fica=1' browsin text
+sess suite-zzz down >/dev/null; kill $CKPID 2>/dev/null
+# Um janitor de versão anterior (sem .janitor-version) é aposentado pelo launch.
+OLDJ="$BROWSIN_DIR/.browsin-velho/src"; mkdir -p "$OLDJ"; echo 'setInterval(()=>{},1e6)' > "$OLDJ/janitor.mjs"
+node "$OLDJ/janitor.mjs" & OJP=$!
+rm -f "$BROWSIN_DIR/.janitor-version"; printf '%s' "$OJP" > "$BROWSIN_DIR/.janitor-lock"
+BROWSIN_JANITOR=on BROWSIN_JANITOR_INTERVAL_S=1 sess suite-up open $SP/basic.html >/dev/null 2>&1
+for _ in $(seq 1 50); do kill -0 "$OJP" 2>/dev/null || break; sleep 0.1; done
+for _ in $(seq 1 50); do [ -s "$BROWSIN_DIR/.janitor-version" ] && break; sleep 0.1; done
+t "janitor de versão velha dá lugar ao novo" '^morto [0-9]+\.' bash -c "kill -0 $OJP 2>/dev/null && echo vivo || echo morto \$(cat '$BROWSIN_DIR/.janitor-version')"
+sess suite-up down >/dev/null
+
+echo "— verbos (js, wait, settle, flags) —"
+browsin open $SP/basic.html >/dev/null
+browsin js 'const dup = 1; dup' >/dev/null
+t "js redeclara const entre comandos" '^2$'    browsin js 'const dup = 2; dup'
+t "js aceita await no topo"     '^8$'          browsin js 'let z = await Promise.resolve(7); z + 1'
+t "js espera a promise devolvida" '^\{"a":\[1,2\]\}$' browsin js 'new Promise(r => setTimeout(() => r({ a: [1, 2] }), 50))'
+tx "js promise rejeitada falha" 1 'nao deu'    browsin js 'Promise.reject(new Error("nao deu"))'
+tx "js --timeout corta"         1 'timed out after 300ms' browsin js 'new Promise(() => {})' --timeout 300
+t "js --limit corta"            '^aaaaa … \(95 more chars\)$' browsin js '"a".repeat(100)' --limit 5
+js_stdin() { printf 'const s = "aspas \x27simples\x27";\ns.length\n' | browsin js -; }
+t "js - lê do stdin"            '^15$'         js_stdin
+t "js que navega diz para onde" 'page navigated → .*tall\.html' browsin js "location.href = 'file://$SP/tall.html'; new Promise(() => {})"
+t "js: nome não global ensina"  'hint  names inside' browsin js 'naoExisteEsseNome'
+browsin open $SP/basic.html >/dev/null
+tx "wait por expressão"         0 '^wait  ok after' browsin wait 'document.title.length > 0'
+tx "wait por texto"             0 '^wait  ok after' browsin wait 'text=Clicar'
+tx "wait por seletor que não vem" 1 'not visible after 200ms: #nada' browsin wait '#nada' --timeout 200
+tx "wait falso diz o valor atual" 1 'now: throws ReferenceError' browsin wait 'xyzzy > 1' --timeout 200
+t "wait por tempo"              'ok after [1-9][0-9]{2}ms' browsin wait 200
+t "flag desconhecida avisa"     'ignored unknown flag --banana' browsin js 1 --banana 3
+t "alias console é logs"        '^logs '       browsin console
+browsin logs >/dev/null
+t "log repetido sai uma vez, contado" '\[error\] igual  ×5$' browsin js 'for (let i = 0; i < 5; i++) console.error("igual"); 1'
+browsin js 'const big = { n: 1, kids: [] }; big.self = big; for (let i = 0; i < 1e5; i++) big.kids.push({ i }); console.log("grande", big); 1' >/dev/null
+t "log de objeto gigante é cortado e não quebra" 'x' browsin js '"x"'
+browsin viewport 900x700 >/dev/null; browsin open $SP/resize.html >/dev/null; browsin js 'window.__ev=[]' >/dev/null
+browsin js 1 >/dev/null; browsin snap >/dev/null
+t "comando não redimensiona a página ao entrar e sair" '^\[\]$' browsin js 'JSON.stringify(window.__ev)'
+
+fi # part 7
 
 echo
 echo "RESULTADO: $PASS ok, $FAIL falhas"

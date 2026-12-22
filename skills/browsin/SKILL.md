@@ -51,10 +51,12 @@ browsin network [url]            # every request with its status, at protocol le
 browsin snapshot [--onscreen] [--limit N]
 browsin dom <selector> [--nth N] [--html N]
 browsin text [selector] [--limit N] [--nth N]   # normalised innerText — read the page without pixels
-browsin js '<expr>'
+browsin js '<expr>' [--timeout ms] [--limit chars]   # await works; const can be re-declared
+browsin js - <<'EOF' … EOF       # script from stdin (or --file x.js): no shell quoting
+browsin wait <ms | 'text=Foo' | '#sel' | '<expr>'> [--timeout ms]   # instead of a shell sleep
 
 # capture
-browsin snap [--clip SEL] [--pad px] [--full] [--jpeg] [--dpr N] [--name X]
+browsin snap [--wait '<expr>'] [--clip SEL] [--pad px] [--full] [--jpeg] [--dpr N] [--name X]
 browsin pdf [url] [--format a4|a3|letter] [--landscape] [--css-page-size] [--margin in]
 browsin record start [--name X] [--fps N] [--quality N] [--max-seconds N]
 browsin record status
@@ -79,10 +81,28 @@ browsin status · browsin doctor · browsin gc · browsin down [--fresh|--all]
 browsin serve <dir> [--port N] · serve · serve stop    # no-cache static server; down stops it
 browsin perf [url|dir] [--seconds 5] [--trace [-o f.json]]   # fps, frame times, alloc rate, main thread
 browsin --gpu|--no-gpu|--audio <command>     # launch flags; a browser started otherwise is relaunched
+browsin --keep-awake <command>   # never pause or sleep this session (see "Idle sessions rest")
 ```
+
+`--settle ms` after `open`, `check`, `reload`, `click`, `key`, `snap` gives an animation or a late render
+extra time. An unknown flag is reported on stderr (`note  ignored unknown flag …`), never silently used.
 
 A selector is **CSS** or **`text=Sign in`** (what the user reads — better than guessing a soup of
 Tailwind classes). Both pierce **shadow DOM** and **same-origin iframes**.
+
+## Idle sessions rest
+
+An open page keeps rendering with nobody looking (a game: up to a whole CPU core, 300 MB–1 GB). So:
+
+- **Idle 1 min → paused.** Timers, rAF and rendering stop; DOM and JS state stay. The next command
+  resumes it and says so (`note  page was paused…`, on stderr).
+- **Idle 20 min (5 under memory pressure) → asleep.** The browser exits. The next command starts it
+  again, restores cookies (session ones too) and viewport, and reopens the URL. **In-page state is lost**
+  (game progress, a half-filled form, `window.x`, `sessionStorage`, other tabs).
+- Something must keep running or survive while you do other work (a long simulation, a page set up by
+  hand)? `browsin --keep-awake <any command>` once; it holds until `down`. For a short run use
+  `browsin wait '<done expr>' --timeout 300000`: a page under a command is never paused.
+- Done? `browsin down`. It is still the cheapest.
 
 ## Recipes
 
@@ -244,6 +264,10 @@ BROWSIN_SESSION=qa browsin check localhost:5173/experiments \
   use `captureBeyondViewport`, so it triggers no resize — apps that redraw on resize (canvas, Blockly)
   stay intact. `--clip`/`--full` need it to render what is off screen, and then the page is laid out
   again once.
+- **A repeated log line is printed once with its count** (`×312`), 40 distinct lines at most (`logs --all`
+  lifts the limit).
+- **`x is not defined` in `js`** usually means the name lives in a module or bundle, not in `window`:
+  expose it in the page (`window.game = game`) or `await import('/src/x.js')`.
 - **`logs` drains** — reading twice does not repeat. `click`/`key`/`type` also drain when they report.
 - **An error logged right before a redirect is not lost.** `open`, `reload`, `check` and the actions
   (`click`, `key`, `type`, `js`, `upload`, `drag`, `download`, `pdf`) take exceptions and
@@ -262,13 +286,13 @@ BROWSIN_SESSION=qa browsin check localhost:5173/experiments \
 - **Shadow DOM: a descendant combinator does not cross the boundary.** Use the selector from inside
   the component (`#shadowbtn`), not `my-widget button`.
 - **A cross-origin iframe is invisible**; same-origin works, with correct coordinate offsets.
-- **`browsin down` when you are done** — otherwise Chromium stays up (~150 MB). If another AI works in
+- **`browsin down` when you are done** — otherwise Chromium stays up until it falls asleep. If another AI works in
   parallel, `down` kills only *your* session; `down --all --fresh` cleans everything. A session idle
   for more than an hour is reaped on its own, and so is the most idle one above 8 live sessions
   (`BROWSIN_MAX_SESSIONS`); its profile, a login included, goes with it. `down` also cancels the active recording; run
   `record stop` before it to keep the GIF/MP4.
 - **If the harness dies, the janitor covers it.** Each `launch` creates one detached process per base
-  (`BROWSIN_DIR`) that repeats the gc on a timer (≤ 10 min) and exits when no session has a live
+  (`BROWSIN_DIR`) that pauses idle pages, repeats the gc on a timer (≤ 10 min) and exits when no session has a live
   browser — the safety net for a browser forgotten when the run or agent that launched it disappears.
   `BROWSIN_JANITOR=off` turns it off; nothing is installed on the machine, and it never touches another
   user's browser nor a session with a command running (the lock is re-checked at the point of killing;

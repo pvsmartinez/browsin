@@ -53,30 +53,46 @@ export const PORT = Number(process.env.BROWSIN_PORT || (SESSION === 'default' ? 
 
 /** GC: sessions idle past this are reaped; if more than this many are alive, oldest first. */
 export const TTL_MIN = Number(process.env.BROWSIN_TTL_MIN || 60);
+/** Rest: an idle page is paused after FREEZE_S; an idle browser is put to sleep after SLEEP_MIN
+ *  (SLEEP_PRESSURE_MIN when macOS reports memory pressure). 0 turns either off. See rest.mjs. */
+const numEnv = (name, fallback) => {
+  const raw = process.env[name];
+  const n = Number(raw);
+  return raw === undefined || raw === '' || !Number.isFinite(n) || n < 0 ? fallback : n;
+};
+// 60 s: in 3000 real `browsin … sleep N … browsin` calls, no agent waited longer than that.
+export const FREEZE_S = numEnv('BROWSIN_FREEZE_S', 60);
+export const SLEEP_MIN = numEnv('BROWSIN_SLEEP_MIN', 20);
+export const SLEEP_PRESSURE_MIN = 5;
 export const MAX_SESSIONS = Number(process.env.BROWSIN_MAX_SESSIONS || 8);
 
 export const ensureDirs = () => {
   for (const d of [BASE, ROOT, SHOTS, DOWNLOADS]) mkdirSync(d, { recursive: true });
 };
 
-export const readState = () => {
+export const readStateAt = (dir) => {
   try {
-    return JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+    return JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
   } catch {
     return {};
   }
 };
+export const readState = () => readStateAt(ROOT);
 
-export const writeState = (patch) => {
-  ensureDirs();
-  const next = { ...readState(), ...patch };
+export const writeStateAt = (dir, patch) => {
+  const next = { ...readStateAt(dir), ...patch };
   // Atomic: a reader (or a racing writer that slipped past the session lock)
   // must never see a half-written state.json, and a crash mid-write must not
   // corrupt it. Write beside it, then rename — rename(2) is atomic.
-  const tmp = `${STATE_FILE}.${process.pid}.tmp`;
+  const file = join(dir, 'state.json');
+  const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(next, null, 2));
-  renameSync(tmp, STATE_FILE);
+  renameSync(tmp, file);
   return next;
+};
+export const writeState = (patch) => {
+  ensureDirs();
+  return writeStateAt(ROOT, patch);
 };
 
 const MAC = platform() === 'darwin';
@@ -100,6 +116,22 @@ const FALLBACKS = MAC
      '/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'];
 
 /**
+ * Where a build lives: the newest `<kind>-<version>/`, else the unversioned
+ * `<kind>/` older installers wrote. Versioned because a running browser spawns
+ * its helpers from its own path: replacing a build in place breaks every live
+ * session on the machine, a new directory beside it breaks none.
+ */
+export const buildDir = (kind) => {
+  let names = [];
+  try { names = readdirSync(BROWSERS); } catch { /* not installed */ }
+  const versions = names
+    .map((n) => (n.startsWith(`${kind}-`) ? n.slice(kind.length + 1) : ''))
+    .filter((v) => /^\d+(\.\d+)+$/.test(v))
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  return join(BROWSERS, versions.length ? `${kind}-${versions[0]}` : kind);
+};
+
+/**
  * Finds a Chromium to drive. Order matters: `chrome-headless-shell` has no UI
  * layer at all, so it physically cannot appear on screen or touch a real
  * profile — that is the default. `login` needs a window and asks for the full
@@ -113,10 +145,10 @@ const FALLBACKS = MAC
 export const findBinary = ({ needsWindow = false } = {}) => {
   if (process.env.BROWSIN_CHROME) return { path: process.env.BROWSIN_CHROME, shell: false };
 
-  const shell = join(BROWSERS, 'headless-shell/chrome-headless-shell');
+  const shell = join(buildDir('headless-shell'), 'chrome-headless-shell');
   if (!needsWindow && existsSync(shell)) return { path: shell, shell: true };
 
-  const chromiumDir = join(BROWSERS, 'chromium');
+  const chromiumDir = buildDir('chromium');
   if (existsSync(chromiumDir)) {
     if (MAC) {
       const app = readdirSync(chromiumDir).find((n) => n.endsWith('.app'));

@@ -61,13 +61,17 @@ export const QUERY = `(() => {
     if (sel.startsWith('text=')) {
       const want = norm(sel.slice(5)).toLowerCase();
       for (const { root, ox, oy } of roots()) {
-        for (const el of root.querySelectorAll('*')) {
-          const t = norm(el.textContent).toLowerCase();
-          if (!t.includes(want)) continue;
-          // Smallest match wins: skip a parent that only matches via a child.
-          if ([...el.children].some((c) => norm(c.textContent).toLowerCase().includes(want))) continue;
-          push(el, ox, oy);
-        }
+        // Smallest match wins: a parent that only matches via a child is not a
+        // hit. Text a parent lacks no child has, so whole subtrees are skipped —
+        // reading textContent of every node was quadratic on a large page.
+        const descend = (el) => {
+          if (!norm(el.textContent).toLowerCase().includes(want)) return false;
+          let deeper = false;
+          for (const c of el.children) if (descend(c)) deeper = true;
+          if (!deeper) push(el, ox, oy);
+          return true;
+        };
+        for (const el of root.children) descend(el);
       }
     } else {
       for (const { root, ox, oy } of roots()) {

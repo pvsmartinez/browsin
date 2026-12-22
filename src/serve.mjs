@@ -1,5 +1,4 @@
 import { spawn, execFileSync } from 'node:child_process';
-import { createServer } from 'node:http';
 import { createReadStream, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -42,7 +41,9 @@ const argvVal = (name) => {
 
 /* ----------------------------------------------------------- server process */
 
-const runServer = () => {
+const runServer = async () => {
+  // Only the server process pays for loading node:http.
+  const { createServer } = await import('node:http');
   const dir = resolve(argvVal('--dir'));
   const file = argvVal('--file');
   const ttlMs = Number(argvVal('--ttl') || 60) * 60000;
@@ -97,15 +98,17 @@ const runServer = () => {
 
   // Leave when the session no longer names us, or nobody asked for anything in a TTL.
   setInterval(() => {
+    // Only a missing file means the session is over; a read that failed for
+    // another reason (no descriptors left on a busy machine) proves nothing.
     let mine = false;
-    try { mine = JSON.parse(readFileSync(file, 'utf8')).pid === process.pid; } catch { /* gone */ }
+    try { mine = JSON.parse(readFileSync(file, 'utf8')).pid === process.pid; } catch (err) { mine = err?.code !== 'ENOENT'; }
     if (mine && Date.now() - last < ttlMs) return;
     if (mine) rmSync(file, { force: true });
     process.exit(0);
   }, Number(process.env.BROWSIN_SERVE_POLL_MS || 3000)).unref();
 };
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) runServer();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await runServer();
 
 /* --------------------------------------------------------------- control */
 

@@ -27,7 +27,52 @@ export const COLLECTOR = `(() => {
   const fmt = (v) => {
     if (typeof v === 'string') return v;
     if (v instanceof Error) return v.message;
-    try { return JSON.stringify(v); } catch { return String(v); }
+    if (typeof v !== 'object' || v === null) { try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } }
+    return brief(v);
+  };
+  // JSON of an object, stopping once the entry is full. A game that logs a mesh
+  // every frame would otherwise serialise its whole scene to keep 600 chars.
+  const brief = (root) => {
+    let left = 700;
+    const open = [];
+    const walk = (v) => {
+      if (left <= 0) return '…';
+      if (v && typeof v === 'object') {
+        if (open.includes(v)) return '"[circular]"';
+        if (v instanceof Error) v = v.message;
+        else if (v instanceof Date) v = isNaN(v) ? null : v.toISOString();
+        else if (open.length > 5) return Array.isArray(v) ? '[…]' : '{…}';
+      }
+      if (typeof v === 'bigint') { left -= 8; return v + 'n'; }
+      if (v === null || typeof v !== 'object') {
+        const s = JSON.stringify(typeof v === 'string' ? v.slice(0, 700) : v);
+        left -= s === undefined ? 0 : s.length;
+        return s;
+      }
+      open.push(v);
+      const parts = [];
+      const list = Array.isArray(v) || ArrayBuffer.isView(v);
+      if (list) {
+        for (let i = 0; i < v.length; i++) {
+          if (left <= 0) { parts.push('…'); break; }
+          parts.push(walk(v[i]) ?? 'null');
+          left--;
+        }
+      } else {
+        for (const k in v) {
+          if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+          if (left <= 0) { parts.push('…'); break; }
+          let s;
+          try { s = walk(v[k]); } catch { s = '"[throws]"'; }
+          if (s === undefined) continue;
+          parts.push(JSON.stringify(k) + ':' + s);
+          left -= k.length + 4;
+        }
+      }
+      open.pop();
+      return list ? '[' + parts.join(',') + ']' : '{' + parts.join(',') + '}';
+    };
+    try { return walk(root); } catch { return String(root); }
   };
 
   for (const level of ['log', 'info', 'warn', 'error', 'debug']) {

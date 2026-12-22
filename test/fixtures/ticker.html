@@ -1,0 +1,6 @@
+<!doctype html><meta charset="utf-8"><title>ticker</title><p>ticker</p>
+<script>
+  // Notices when time stopped: the largest gap between two 50 ms ticks.
+  window.ticks = 0; window.maxGap = 0; let last = Date.now();
+  setInterval(() => { const n = Date.now(); maxGap = Math.max(maxGap, n - last); last = n; ticks++; }, 50);
+</script>
