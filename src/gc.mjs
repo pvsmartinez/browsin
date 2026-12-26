@@ -142,7 +142,7 @@ export const listSessions = () => {
   // a BROWSIN_DIR that is itself a session directory (a caller pointing at the
   // wrong level) would have its profile and shots reaped as stale sessions.
   const flat = existsSync(join(BASE, 'state.json')) || existsSync(join(BASE, 'profile'));
-  const RESERVED = new Set(['profile', 'shots', 'downloads', 'record']);
+  const RESERVED = new Set(['profile', 'shots', 'downloads', 'record', 'film']);
   if (flat) {
     entry('default', BASE, [...RESERVED, 'state.json', 'serve.json'].map((n) => join(BASE, n)));
   }

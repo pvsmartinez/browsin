@@ -31,6 +31,12 @@ export const SESSION =
   rawSession.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) ||
   'default';
 
+/**
+ * The conversation behind the command, whatever session name it picked: it is
+ * who `remind.mjs` tells about a browser left open. Empty in a plain script.
+ */
+export const OWNER = process.env.PI_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || process.env.TERM_SESSION_ID || '';
+
 /** "default" stays flat (BASE/profile, BASE/state.json); named sessions nest. */
 export const ROOT = SESSION === 'default' ? BASE : join(BASE, SESSION);
 export const PROFILE = join(ROOT, 'profile');
@@ -64,7 +70,11 @@ const numEnv = (name, fallback) => {
 // 12 s: 73% of the real gaps between two commands are over 10 s, and a 3D scene draws 60 fps through them.
 export const STILL_S = numEnv('BROWSIN_STILL_S', 12);
 export const FREEZE_S = numEnv('BROWSIN_FREEZE_S', 60);
-export const SLEEP_MIN = numEnv('BROWSIN_SLEEP_MIN', 20);
+export const SLEEP_MIN = numEnv('BROWSIN_SLEEP_MIN', 5);
+/** --keep-awake is a promise to come back: this long without a command and it lapses. 0: only the TTL ends it. */
+export const AWAKE_MIN = numEnv('BROWSIN_AWAKE_MIN', 10);
+/** A leased browser belongs to a running script, which may compute for a while between two commands. */
+export const SLEEP_LEASED_MIN = 20;
 export const SLEEP_PRESSURE_MIN = 5;
 export const MAX_SESSIONS = Number(process.env.BROWSIN_MAX_SESSIONS || 8);
 

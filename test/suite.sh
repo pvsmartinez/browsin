@@ -272,6 +272,41 @@ t "record rejeita conflito de formato" 'conflicts' browsin record stop -o "$BROW
 t "record rejeita max-gap inválido" 'non-negative' browsin record stop --max-gap abc
 t "record cancel" 'canceled' browsin record cancel
 t "record cancel limpa estado" 'not recording' browsin record status
+browsin record start --name folha >/dev/null; browsin click '#b' >/dev/null
+t "record stop em folha de quadros, sem ffmpeg" 'folha\.jpg' env PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" "$HERE/../bin/browsin" record stop -o "$BROWSIN_DIR/folha.jpg"
+
+echo "— filme em tempo real —"
+F="$BROWSIN_DIR/filme"
+browsin js 'document.body.insertAdjacentHTML("beforeend","<div id=mv style=\"position:fixed;top:0;left:0;width:200px;height:100px;background:red\"></div>"); window.anda=()=>{const f=(t)=>{mv.style.left=(t/5%300)+"px";requestAnimationFrame(f)};requestAnimationFrame(f)}; 1' >/dev/null
+t "film sem movimento avisa" 'nothing moved' browsin record film --seconds 0.3 -o "$F-parado.jpg"
+t "film em quadros diz momentos e quadros reais" '6 moments.*real  [0-9]+ frames filmed' bash -c '"$0" "$@" | tr "\n" " "' "$HERE/../bin/browsin" record film --seconds 1 --count 6 --do 'anda()' -o "$F.jpg"
+t "film: a folha é um JPEG" 'JPEG image' file "$F.jpg"
+t "film não esconde a página nem deixa aba" '^visible 1$' bash -c 'echo "$("$0" js document.visibilityState) $("$0" tabs | grep -c "^  [0-9]")"' "$HERE/../bin/browsin"
+if command -v ffmpeg >/dev/null 2>&1; then
+  t "film em dois formatos recorta o elemento" 'filme\.mp4.*filme\.jpg' bash -c '"$0" "$@" | tr "\n" " "' "$HERE/../bin/browsin" record film --seconds 1 --format mp4,frames --clip '#b' -o "$F"
+  t "film mp4 dura o tempo pedido" '^1\.0' ffprobe -v error -show_entries format=duration -of csv=p=0 "$F.mp4"
+fi
+tx "film: --do que falha diz por quê" 1 'do failed: ReferenceError' browsin record film --seconds 0.3 --do 'naoExiste()'
+tx "film recusa formato desconhecido" 1 'unknown --format avi' browsin record film --format avi
+tx "film recusa extensão em conflito" 1 'conflicts' browsin record film --format frames -o x.mp4
+browsin open $SP/basic.html >/dev/null
+
+echo "— lembrete —"
+bx() { env CLAUDE_CODE_SESSION_ID=conversa "$HERE/../bin/browsin" "$@"; }
+hook() { printf '{"session_id":"%s","hook_event_name":"%s","agent_id":"%s"%s}' "$1" "$2" "$3" "$4" | bx remind --hook; }
+t "ligar com --keep-awake avisa" 'draws nonstop' env BROWSIN_SESSION=esquecido CLAUDE_CODE_SESSION_ID=conversa "$HERE/../bin/browsin" open $SP/basic.html --keep-awake
+sleep 1
+t "outro comando da conversa lembra do esquecido" 'browser "esquecido" is still open.*BROWSIN_SESSION=esquecido browsin down' env BROWSIN_REMIND_MIN=0.01 CLAUDE_CODE_SESSION_ID=conversa "$HERE/../bin/browsin" js 1
+tnot "não repete em seguida" 'still open' env BROWSIN_REMIND_MIN=0.01 CLAUDE_CODE_SESSION_ID=conversa "$HERE/../bin/browsin" js 1
+tnot "não lembra outra conversa" 'still open' env BROWSIN_REMIND_MIN=0.01 CLAUDE_CODE_SESSION_ID=outra "$HERE/../bin/browsin" js 1
+tnot "hook não segura outra conversa" 'block' hook outra Stop m
+tnot "hook não segura duas vezes" 'block' hook conversa Stop s1 ',"stop_hook_active":true'
+t "hook segura o fim do agente" '"decision":"block".*esquecido' hook conversa SubagentStop a1
+tnot "hook só segura cada agente uma vez" 'block' hook conversa SubagentStop a1
+t "hook de ferramenta acrescenta contexto" 'additionalContext.*esquecido' env BROWSIN_REMIND_MIN=0.01 bash -c 'echo "{\"session_id\":\"conversa\",\"hook_event_name\":\"PostToolUse\"}" | "$0" remind --hook' "$HERE/../bin/browsin"
+lixo() { echo lixo | bx remind --hook; }
+tx "hook com entrada ruim fica calado" 0 '^$' lixo
+BROWSIN_SESSION=esquecido browsin down >/dev/null
 
 echo "— interação —"
 t "click"                 'clicado|click '     browsin click '#b'
@@ -886,9 +921,16 @@ t "e fica visível de novo" '^visible true 1280x800$' sess suite-rest js "$RAF"
 idle_for suite-rest 30; rest_pass $SR; idle_for suite-rest 90; rest_pass BROWSIN_FREEZE_S=60 BROWSIN_SLEEP_MIN=0
 t "depois do degrau ainda vem a pausa" '"frozen":true' state_of suite-rest
 t "da pausa também volta desenhando" '^visible true 1280x800$' sess suite-rest js "$RAF"
-sess suite-rest --keep-awake js 1 >/dev/null; idle_for suite-rest 9000
-rest_pass BROWSIN_FREEZE_S=10 BROWSIN_SLEEP_MIN=10 BROWSIN_TTL_MIN=600
+sess suite-rest --keep-awake js 1 >/dev/null; idle_for suite-rest 500
+rest_pass BROWSIN_FREEZE_S=10 BROWSIN_SLEEP_MIN=1
 tnot "--keep-awake não é pausada nem dorme" '"frozen":true|"asleep"' state_of suite-rest
+idle_for suite-rest 660; rest_pass BROWSIN_SLEEP_MIN=60
+t "--keep-awake vence depois de 10 min sem comando" '"keepAwake":false.*"asleep":\{' state_of suite-rest
+own() { node -e 'const f=process.argv[1],fs=require("fs"),s=JSON.parse(fs.readFileSync(f));s.ownerPid=Number(process.argv[2]);fs.writeFileSync(f,JSON.stringify(s))' "$BROWSIN_DIR/suite-rest/state.json" "$1"; }
+sess suite-rest --keep-awake js 1 >/dev/null 2>&1; own $$; idle_for suite-rest 90; rest_pass BROWSIN_SLEEP_MIN=60
+tnot "agente vivo: o navegador fica" '"asleep":\{' state_of suite-rest
+sleep 0 & DEAD=$!; wait $DEAD; own $DEAD; rest_pass BROWSIN_SLEEP_MIN=60
+t "agente morto: dorme na rodada seguinte, mesmo com --keep-awake" '"asleep":\{' state_of suite-rest
 sess suite-rest down >/dev/null
 # Sono: o browser sai, a URL e o cookie de sessão (que morre com o browser) voltam.
 node -e 'const h=require("http");h.createServer((q,r)=>{r.setHeader("content-type","text/html");if(q.url==="/in")r.setHeader("set-cookie","sid=abc; HttpOnly");r.end("<title>c</title><p>cookie="+(q.headers.cookie||"nenhum")+"</p>")}).listen(0,"127.0.0.1",function(){console.log(this.address().port)})' > "$BROWSIN_DIR/ck" & CKPID=$!

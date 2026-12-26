@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { CDP, cdpHttp } from './cdp.mjs';
 import { COLLECTOR } from './collector.mjs';
 import { QUERY } from './query.mjs';
-import { ensureDirs, findBinary, readState, writeState, FREEZE_S, STILL_S, PORT, PROFILE, ROOT, STATE_FILE, SESSION } from './paths.mjs';
+import { ensureDirs, findBinary, readState, writeState, AWAKE_MIN, FREEZE_S, STILL_S, PORT, PROFILE, ROOT, STATE_FILE, SESSION, OWNER } from './paths.mjs';
 import { gc, gcDue, isAlive, listSessions } from './gc.mjs';
 import { acquireSessionLock } from './lock.mjs';
 import { spawnJanitor } from './janitor.mjs';
@@ -337,6 +337,18 @@ const attachPage = async (port) => {
   return { cdp, target };
 };
 
+/** The outermost agent process this command runs under (0: none found; an agent can run another), so the janitor can tell when it is gone. */
+const agentPid = () => {
+  try {
+    const up = new Map(execFileSync('ps', ['-axo', 'pid=,ppid=,comm='], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] })
+      .split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(l)).filter(Boolean).map((m) => [Number(m[1]), [Number(m[2]), m[3]]]));
+    let found = 0;
+    for (let p = process.ppid, n = 0; up.has(p) && n < 40; p = up.get(p)[0], n++) if (/(^|\/)(claude|codex|pi)$/.test(up.get(p)[1])) found = p;
+    return found;
+  } catch { /* no ps: the idle limits still apply */ }
+  return 0;
+};
+
 /**
  * `restore: false` is for commands that navigate anyway: a session that was
  * asleep gets its cookies back, but not the page the command would replace.
@@ -395,7 +407,11 @@ export const connect = async ({ headed = false, restore = true } = {}) => {
   await Promise.all(setup);
   // lastUsed is what the GC's idle TTL reads — every command is activity.
   const awake = envFlag('BROWSIN_KEEP_AWAKE');
-  writeState({ lastUsed: Date.now(), ...(awake === null ? {} : { keepAwake: awake }) });
+  if (awake && !readState().keepAwake && !process.env.BROWSIN_LEASE) {
+    process.stderr.write(`note  --keep-awake: "${SESSION}" now draws nonstop, using CPU, until \`browsin down\`${AWAKE_MIN ? ` or ${AWAKE_MIN} min without a command` : ''} — close it when done\n`);
+  }
+  const ownerPid = OWNER && (state.owner !== OWNER || state.ownerPid === undefined || (state.ownerPid && !isAlive(state.ownerPid))) ? agentPid() : null; // null: already known
+  writeState({ lastUsed: Date.now(), ...(OWNER ? { owner: OWNER } : {}), ...(ownerPid === null ? {} : { ownerPid }), ...(awake === null ? {} : { keepAwake: awake }) });
 
   // The document already loaded is not covered by the hook above.
   await cdp.eval(`${hooks};0`).catch(() => {});

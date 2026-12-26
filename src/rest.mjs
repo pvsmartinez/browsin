@@ -2,9 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CDP, cdpHttp } from './cdp.mjs';
-import { listSessions, terminateBrowser, sessionProfile } from './gc.mjs';
+import { isAlive, listSessions, terminateBrowser, sessionProfile } from './gc.mjs';
 import { leaseHeld, tryAcquireAt } from './lock.mjs';
-import { FREEZE_S, SLEEP_MIN, SLEEP_PRESSURE_MIN, STILL_S, readStateAt, writeStateAt } from './paths.mjs';
+import { AWAKE_MIN, FREEZE_S, SLEEP_LEASED_MIN, SLEEP_MIN, SLEEP_PRESSURE_MIN, STILL_S, readStateAt, writeStateAt } from './paths.mjs';
 
 /**
  * What an idle browser costs. A page left open keeps rendering with nobody
@@ -25,8 +25,10 @@ import { FREEZE_S, SLEEP_MIN, SLEEP_PRESSURE_MIN, STILL_S, readStateAt, writeSta
  *     browser, puts them back and reopens the URL. In-page state is lost.
  *
  * Both happen under the session lock, so a command never sees them midway. A
- * visible window (login), an active recording and a `--keep-awake` session are
- * left alone.
+ * visible window (login) and an active recording are left alone. `--keep-awake`
+ * holds for AWAKE_MIN without a command, then the browser goes to sleep. When the
+ * agent process that opened a browser is gone (`ownerPid`), nobody is coming back:
+ * it sleeps on the next round, --keep-awake or not.
  */
 
 const COOKIES = 'sleep-cookies.json';
@@ -108,7 +110,7 @@ const putToSleep = async (s, state) => {
   // Only once everything worth keeping is in hand.
   if (!(await terminateBrowser(state.pid, sessionProfile(s)))) return false;
   if (cookies.length) writeFileSync(join(s.dir, COOKIES), JSON.stringify(cookies), { mode: 0o600 });
-  writeStateAt(s.dir, { pid: null, frozen: false, targetId: null,
+  writeStateAt(s.dir, { pid: null, frozen: false, keepAwake: false, targetId: null,
     asleep: { url: page && page.url !== 'about:blank' ? page.url : null, tabs: pages.length, at: Date.now() } });
   return true;
 };
@@ -125,7 +127,10 @@ export const restPass = async ({ stillS = STILL_S, freezeS = FREEZE_S, sleepMin 
   if (!stillS && !freezeS && !sleepMin) return actions;
   const idleS = (st) => (Date.now() - (st.lastUsed || Date.now())) / 1000;
   // `--keep-awake` in a pool slot is a wish of the lease, and ends with it.
-  const keeps = (s, st) => st.keepAwake && !(s.name.startsWith('pool-') && !leaseHeld(s.name));
+  const keeps = (s, st) => st.keepAwake && (s.name.startsWith('pool-') ? leaseHeld(s.name) : !lapsed(st));
+  // A minute of grace: a command may be running for an agent that has just been replaced.
+  const orphan = (st) => !!st.ownerPid && !isAlive(st.ownerPid) && idleS(st) > 60;
+  const lapsed = (st) => orphan(st) || (AWAKE_MIN > 0 && idleS(st) > AWAKE_MIN * 60);
   const can = (s, st) => st.pid && st.port && !st.headed && !st.recording && !keeps(s, st);
   const live = listSessions().filter((s) => s.alive && can(s, s.state));
   if (!live.length) return actions;
@@ -134,7 +139,9 @@ export const restPass = async ({ stillS = STILL_S, freezeS = FREEZE_S, sleepMin 
     sleepS = SLEEP_PRESSURE_MIN * 60;
   }
   for (const s of live) {
-    const wants = (st) => (sleepS && idleS(st) > sleepS ? 'sleep' : freezeS && (!st.frozen || st.frozen === 'still') && idleS(st) > freezeS ? 'pause'
+    const limitS = leaseHeld(s.name) ? Math.max(sleepS, SLEEP_LEASED_MIN * 60) : sleepS;
+    const over = (st) => idleS(st) > limitS || (!leaseHeld(s.name) && (orphan(st) || (st.keepAwake && lapsed(st))));
+    const wants = (st) => (sleepS && over(st) ? 'sleep' : freezeS && (!st.frozen || st.frozen === 'still') && idleS(st) > freezeS ? 'pause'
       : stillS && !st.frozen && st.stillSeen !== st.lastUsed && idleS(st) > stillS ? 'still' : null);
     if (!wants(s.state)) continue;
     const release = tryAcquireAt(s.dir);

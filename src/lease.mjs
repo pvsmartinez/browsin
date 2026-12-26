@@ -78,7 +78,7 @@ const resetSlot = async (slot) => {
   for (let i = 0; i < 40 && !(release = tryAcquireAt(dir)); i++) await sleep(50);
   try {
     const st = readStateAt(dir);
-    rmSync(join(dir, 'record'), { recursive: true, force: true });
+    for (const d of ['record', 'film']) rmSync(join(dir, d), { recursive: true, force: true });
     rmSync(join(dir, 'sleep-cookies.json'), { force: true });
     let up = isAlive(st.pid) && !!st.port && !st.headed;
     if (up && !release) up = false; // still being driven: only closing it is safe

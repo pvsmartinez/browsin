@@ -148,6 +148,7 @@ Configuração — workspace (`<raiz>/.pi/tools.json`) ou global (`~/.pi/agent/t
 | `network [url]` | toda request com o status code, no nível do protocolo |
 | `snap [--clip SEL] [--full] [--jpeg]` | screenshot; default viewport em 1x |
 | `pdf [url] [--format a4\|a3] [--landscape]` | imprime honrando `@page` e quebra de página |
+| `record film [--seconds N] [--format frames\|mp4\|gif]` | filma a página em tempo real: folha de quadros ou vídeo |
 | `record start\|status\|stop\|cancel` | grava os estados de um fluxo em GIF/MP4, sem pôr frames no output |
 | `click` · `hover` · `type [--enter]` · `key` · `select` | interação |
 | `upload <sel> <arquivo…>` · `download <sel>` | arquivos entrando e saindo |
@@ -242,6 +243,22 @@ BROWSIN_SESSION=qa browsin down      # no fim da bateria
   sobrescrevem `check.png`). Uma `BROWSIN_SESSION` própria mantém o gate fora do browser da sua
   sessão interativa.
 
+### Filmar um movimento
+
+`record film` filma a página em tempo real (`Page.startScreencast`): o comando fica preso por `--seconds` (3) e
+sai com o arquivo pronto. Vem do próprio navegador, então não pede permissão de gravação de tela, não abre
+janela e não deixa processo. Quem pede escolhe o que recebe:
+
+```bash
+browsin record film --do 'game.attack()'                    # folha de quadros: uma imagem, com o tempo de cada momento
+browsin record film --format mp4 -o golpe.mp4               # vídeo, para um modelo que lê vídeo ou para gente
+browsin record film --format mp4,frames --clip canvas -o golpe   # os dois da mesma tomada
+```
+
+O tempo zero é o disparo do `--do`. `--count` (12) é o número de momentos na folha, `--fps` (30) o do vídeo. A folha
+não usa ffmpeg; mp4 e gif usam. A saída diz quantos quadros a página desenhou de verdade: com a máquina ocupada são
+poucos, e aí o filme não serve para julgar fluidez (`browsin perf` serve).
+
 ### Gravar uma demonstração
 
 `record` é propositalmente orientado a agentes: não filma o tempo de raciocínio entre comandos.
@@ -255,7 +272,7 @@ browsin record start --name cadastro --fps 12       # default: cap de 5 min
 browsin click 'text=Criar conta'
 browsin type 'input[name="email"]' aluno@exemplo.com
 browsin key Enter --on 'input[name="email"]' --wait 'location.pathname === "/inicio"'
-browsin record stop -o out/cadastro.gif --width 960 # MP4: extensão .mp4 ou --format mp4
+browsin record stop -o out/cadastro.gif --width 960 # MP4: extensão .mp4 ou --format mp4; folha de quadros: .jpg
 ```
 
 Por default, cada intervalo fica limitado a 1 segundo (`--max-gap`), eliminando as pausas do
@@ -307,11 +324,23 @@ janitor e sob o lock da sessão:
    janela é minimizada: rAF e render param, timers e rede seguem. Painel carregando dados não é tocado.
 1. **pausa** (`BROWSIN_FREEZE_S`, 60 s): `Page.setWebLifecycleState: frozen`. Timers, rAF e render
    param (CPU → ~0), DOM e estado do JS ficam. O próximo comando retoma e avisa no stderr.
-2. **sono** (`BROWSIN_SLEEP_MIN`, 20 min; 5 sob pressão de memória do macOS): o browser sai. Perfil,
+2. **sono** (`BROWSIN_SLEEP_MIN`, 5 min; 20 para navegador emprestado por `lease`; na rodada seguinte se o processo do
+   agente que o abriu morreu): o browser sai. Perfil,
    viewport, URL e cookies de sessão ficam; o próximo comando sobe outro e reabre a URL. O estado em
    memória da página se perde.
 
-`--keep-awake` isenta a sessão até o `down`; janela de `login` e gravação ativa nunca descansam.
+`--keep-awake` isenta a sessão até o `down` ou 10 min sem comando (`BROWSIN_AWAKE_MIN`), e aí ela dorme; janela de `login` e gravação ativa nunca descansam.
+
+**O browsin lembra o agente do que ele deixou aberto** (`src/remind.mjs`). O estado guarda a conversa que abriu cada
+navegador (`owner`). Todo comando avisa, no stderr, dos *outros* navegadores da mesma conversa ociosos há 5 min
+(`BROWSIN_REMIND_MIN`), com o comando de fechar; o mesmo aviso só volta depois de 10 min. Para alcançar o agente que
+parou de usar o browsin, o harness chama `browsin remind --hook` (hook do Claude Code: JSON no stdin e no stdout). Em
+`PostToolUse` ele acrescenta o aviso; em `Stop` e `SubagentStop` segura o fim uma vez, e só por navegador com
+`--keep-awake`. Não é instalado sozinho; em `settings.json`, para cada um dos três eventos:
+
+```json
+{ "hooks": [{ "type": "command", "command": "browsin remind --hook", "timeout": 5 }] }
+```
 
 **Quem escolhe o navegador é o browsin** (`src/lease.mjs`). Nome de sessão é navegador, então um agente que
 inventava um nome por tarefa abria um por tarefa: uma conversa deixou 12 de pé sem nunca usar mais de 4 juntos.
@@ -365,7 +394,8 @@ subo é `BROWSIN_ORPHAN_GRACE_S` (default 300s).
 | `BROWSIN_SESSION` | namespace da sessão (default: `PI_SESSION_ID`, senão `CLAUDE_CODE_SESSION_ID`, senão `TERM_SESSION_ID`, senão `default`) |
 | `BROWSIN_DIR` | raiz (default `/tmp/browsin`); sessões nomeadas viram subdiretório, a `default` fica na raiz |
 | `BROWSIN_PORT` | porta fixa (default: o Chrome escolhe uma livre; `state.json` guarda qual) |
-| `BROWSIN_STILL_S` · `BROWSIN_FREEZE_S` · `BROWSIN_SLEEP_MIN` | descanso da sessão ociosa: para o desenho de canvas (12) · pausa a página (60) · encerra o browser (20). `0` desliga |
+| `BROWSIN_STILL_S` · `BROWSIN_FREEZE_S` · `BROWSIN_SLEEP_MIN` | descanso da sessão ociosa: para o desenho de canvas (12) · pausa a página (60) · encerra o browser (5). `0` desliga |
+| `BROWSIN_REMIND_MIN` | ociosidade para lembrar o agente do navegador aberto (5). `0` desliga |
 | `BROWSIN_GPU` (1/0) · `BROWSIN_GPU_FLAGS` | GPU (default on no macOS) e as flags exatas quando ligada |
 | `BROWSIN_AUDIO=1` · `BROWSIN_CACHE=1` | som ligado · cache HTTP ligado (default: mudo, sem cache) |
 | `BROWSIN_TTL_MIN` · `BROWSIN_MAX_SESSIONS` | coleta: ociosidade e teto de sessões vivas |
@@ -384,7 +414,7 @@ lista a tela inteira em ~250 tokens onde um print custa ~1500.
 processo curto que ataca a mesma aba e drena o buffer — não existe processo de fundo guardando
 estado, e o que o CDP zera ao desconectar (viewport, coletor) é restaurado no attach a partir do
 `state.json` da sessão. `record` preserva essa decisão: os próprios comandos capturam keyframes;
-não há gravador residente entre uma ação e outra. (A exceção posterior é o **janitor**: um
+não há gravador residente entre uma ação e outra, e `record film` só existe enquanto o comando roda. (A exceção posterior é o **janitor**: um
 processo destacado por base que só repete o `gc` no timer e não guarda estado de sessão nenhum —
 sem ele, o browser cujo harness morreu ficava de pé para sempre.)
 

@@ -2,10 +2,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { connect } from './browser.mjs';
+import { drawSheet } from './sheet.mjs';
 import { ROOT, SHOTS, ensureDirs, readState, writeState } from './paths.mjs';
 
 /**
- * Screen recording without a daemon and without Page.startScreencast. The
+ * Screen recording without a daemon and without Page.startScreencast (that is
+ * `record film`, in film.mjs, for one movement in real time). The
  * `record start` invocation persists the recording in state.json; from then on
  * every CLI invocation that can change pixels (open, click, type, js, …) saves
  * one JPEG of the viewport to disk before it exits. `record stop` feeds the
@@ -131,7 +133,7 @@ const listFrames = () => {
 };
 
 /** JPEG dimensions straight from the SOF marker — no image library needed. */
-const jpegSize = (buf) => {
+export const jpegSize = (buf) => {
   let i = 2;
   while (i + 9 < buf.length) {
     if (buf[i] !== 0xff) { i++; continue; }
@@ -145,13 +147,58 @@ const jpegSize = (buf) => {
   return null;
 };
 
+/**
+ * Frames on disk + how long each stays → GIF or MP4. Shared by `record stop`
+ * and `record film`. `constant` keeps a fixed frame rate in the MP4 (film);
+ * a flow of a few states is better off without the repeats.
+ */
+export const encode = ({ ffmpeg, frames, durs, format, out, fps, filter, dir, constant = false }) => {
+  // ffconcat keeps the timing honest; the trailing repeat exists so the last
+  // duration is honoured (the duplicate shows the same pixels, so it is free).
+  // Paths are quoted ffmpeg-style: a single quote closes, escapes, reopens.
+  const ffq = (p) => `'${String(p).replace(/'/g, "'\\''")}'`;
+  const listFile = join(dir, 'ffconcat.txt');
+  writeFileSync(listFile, ['ffconcat version 1.0',
+    ...frames.flatMap((f, i) => [`file ${ffq(f.file)}`, `duration ${(durs[i] / 1000).toFixed(3)}`]),
+    `file ${ffq(frames[frames.length - 1].file)}`].join('\n'));
+
+  // The direct concat→palette run failed on real frames; the robust order is
+  // concat → constant-fps MP4 (timing and size normalised once) → palette GIF.
+  // For mp4 the concat feed is already the target container, so one pass.
+  const midFile = join(dir, 'pipeline.mp4');
+  const total = (durs.reduce((a, b) => a + b, 0) / 1000).toFixed(3);
+  const run = (ffArgs) => {
+    try {
+      execFileSync(ffmpeg, ['-v', 'error', '-y', ...ffArgs], { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      throw new Error(`ffmpeg failed: ${String(err.stderr || err.message).split('\n')[0]}\n      frames were in ${dir}`);
+    }
+  };
+  // The concat feed ends on the last frame's timestamp: `tpad` holds it to the full length.
+  const vf = constant ? `${filter},fps=${fps},tpad=stop_mode=clone:stop_duration=${total}` : filter;
+  const feed = ['-f', 'concat', '-safe', '0', '-i', listFile, '-vf', vf];
+  const x264 = (crf) => ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-pix_fmt', 'yuv420p'];
+  const fixed = constant ? ['-r', String(fps), '-t', total] : ['-r', String(fps)];
+  try {
+    if (format === 'gif') {
+      run([...feed, ...fixed, ...x264(constant ? 20 : 26), midFile]);
+      run(['-i', midFile,
+        '-vf', 'split[a][b];[a]palettegen=128[p];[b][p]paletteuse', '-loop', '0', out]);
+    } else if (constant) {
+      run([...feed, ...fixed, ...x264(20), '-movflags', '+faststart', out]);
+    } else {
+      const mp4Args = (vfrFlag) => [...feed, ...vfrFlag, ...x264(26), '-movflags', '+faststart', out];
+      try { run(mp4Args(['-fps_mode', 'vfr'])); }
+      catch { run(mp4Args(['-vsync', 'vfr'])); } // ffmpeg older than 5 spelled VFR this way
+    }
+  } finally {
+    rmSync(midFile, { force: true });
+  }
+};
+
 export const stopRecording = async (args = {}) => {
   const rec = active();
   if (!rec) throw new Error('no active recording — `browsin record start` first');
-  const ffmpeg = findFfmpeg();
-  if (!ffmpeg) {
-    throw new Error(`ffmpeg not found — install it (macOS: brew install ffmpeg); frames kept in ${FRAMES_DIR}`);
-  }
   const frames = listFrames();
   if (!frames.length) {
     cancelRecording();
@@ -163,23 +210,29 @@ export const stopRecording = async (args = {}) => {
   // rename. With neither flag, `<name>.gif` lands in shots/.
   let requested = args.o || args.out;
   const declared = args.format ? String(args.format).toLowerCase() : null;
-  if (declared && declared !== 'gif' && declared !== 'mp4') {
-    throw new Error(`unknown --format ${declared} (gif, mp4)`);
+  if (declared && !['gif', 'mp4', 'frames'].includes(declared)) {
+    throw new Error(`unknown --format ${declared} (gif, mp4, frames)`);
   }
-  const ext = requested ? extname(requested).slice(1).toLowerCase() : null;
-  if (requested && ext && ext !== 'gif' && ext !== 'mp4') {
-    throw new Error(`${requested}: unknown extension .${ext} — use .gif or .mp4, or pass --format`);
+  const suffix = requested ? extname(requested).slice(1).toLowerCase() : null;
+  const ext = suffix === 'jpg' || suffix === 'jpeg' ? 'frames' : suffix;
+  if (requested && ext && !['gif', 'mp4', 'frames'].includes(ext)) {
+    throw new Error(`${requested}: unknown extension .${ext} — use .gif, .mp4 or .jpg (a sheet of frames), or pass --format`);
   }
   const format = declared || ext || 'gif';
   if (declared && ext && declared !== ext) {
-    throw new Error(`--format ${declared} conflicts with the extension of ${requested} (.${ext})`);
+    throw new Error(`--format ${declared} conflicts with the extension of ${requested} (.${suffix})`);
   }
-  if (requested && !ext) requested = `${requested}.${format}`;
+  const ffmpeg = format === 'frames' ? null : findFfmpeg();
+  if (format !== 'frames' && !ffmpeg) {
+    throw new Error(`ffmpeg not found — install it (macOS: brew install ffmpeg) or ask for --format frames; frames kept in ${FRAMES_DIR}`);
+  }
+  const fileExt = format === 'frames' ? 'jpg' : format;
+  if (requested && !ext) requested = `${requested}.${fileExt}`;
   let out = requested;
   if (!out) {
     ensureDirs();
-    out = join(SHOTS, `${rec.name}.${format}`);
-    for (let n = 2; existsSync(out); n++) out = join(SHOTS, `${rec.name}-${n}.${format}`);
+    out = join(SHOTS, `${rec.name}.${fileExt}`);
+    for (let n = 2; existsSync(out); n++) out = join(SHOTS, `${rec.name}-${n}.${fileExt}`);
   }
   const parent = dirname(out);
   if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
@@ -203,15 +256,7 @@ export const stopRecording = async (args = {}) => {
     return Math.min(Math.max(gap, tick), cap);
   });
 
-  // ffconcat keeps the timing honest; the trailing repeat exists so the last
-  // duration is honoured (the duplicate shows the same pixels, so it is free).
-  // Paths are quoted ffmpeg-style: a single quote closes, escapes, reopens.
-  const ffq = (p) => `'${String(p).replace(/'/g, "'\\''")}'`;
-  const listFile = join(RECORD_DIR, 'ffconcat.txt');
-  writeFileSync(listFile, ['ffconcat version 1.0',
-    ...frames.flatMap((f, i) => [`file ${ffq(f.file)}`, `duration ${(durs[i] / 1000).toFixed(3)}`]),
-    `file ${ffq(frames[frames.length - 1].file)}`].join('\n'));
-
+  let sheet = null;
   // Everything is normalised to the first frame (a viewport change mid-flow
   // must not corrupt the stream); --width overrides it.
   const first = jpegSize(readFileSync(frames[0].file)) || { w: 1280, h: 800 };
@@ -222,34 +267,18 @@ export const stopRecording = async (args = {}) => {
   const outW = even(width);
   const outH = even(first.h * width / first.w);
 
-  // The direct concat→palette run failed on real frames; the robust order is
-  // concat → constant-fps MP4 (timing and size normalised once) → palette GIF.
-  // For mp4 the concat feed is already the target container, so one pass.
-  const scale = `scale=${outW}:${outH}:flags=lanczos`;
-  const midFile = join(RECORD_DIR, 'pipeline.mp4');
-  const run = (ffArgs) => {
+  if (format === 'frames') {
+    const { cdp } = await connect();
     try {
-      execFileSync(ffmpeg, ['-v', 'error', '-y', ...ffArgs], { stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (err) {
-      throw new Error(`ffmpeg failed: ${String(err.stderr || err.message).split('\n')[0]}\n      frames kept in ${FRAMES_DIR}`);
-    }
-  };
-  try {
-    if (format === 'gif') {
-      run(['-f', 'concat', '-safe', '0', '-i', listFile,
-        '-vf', scale, '-r', String(rec.fps),
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p', midFile]);
-      run(['-i', midFile,
-        '-vf', 'split[a][b];[a]palettegen=128[p];[b][p]paletteuse', '-loop', '0', out]);
-    } else {
-      const mp4Args = (vfrFlag) => ['-f', 'concat', '-safe', '0', '-i', listFile, '-vf', scale,
-        ...vfrFlag, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26',
-        '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out];
-      try { run(mp4Args(['-fps_mode', 'vfr'])); }
-      catch { run(mp4Args(['-vsync', 'vfr'])); } // ffmpeg older than 5 spelled VFR this way
-    }
-  } finally {
-    rmSync(midFile, { force: true });
+      // Every state of the flow, or --count of them evenly picked.
+      const max = Math.min(Math.max(Math.round(Number(args.count)) || 24, 1), 60);
+      const n = Math.min(frames.length, max);
+      const cells = Array.from({ length: n }, (_, i) => frames[n === 1 ? 0 : Math.round((i * (frames.length - 1)) / (n - 1))])
+        .map((f) => ({ file: f.file, label: `#${frames.indexOf(f) + 1}` }));
+      sheet = await drawSheet(cdp, cells, { size: first, out });
+    } finally { cdp.close(); }
+  } else {
+    encode({ ffmpeg, frames, durs, format, out, fps: rec.fps, dir: RECORD_DIR, filter: `scale=${outW}:${outH}:flags=lanczos` });
   }
 
   const videoMs = durs.reduce((a, b) => a + b, 0);
@@ -257,8 +286,8 @@ export const stopRecording = async (args = {}) => {
   const meta = {
     format,
     output: out,
-    width: outW,
-    height: outH,
+    width: sheet ? sheet.width : outW,
+    height: sheet ? sheet.height : outH,
     frames: frames.length,
     fps: rec.fps,
     quality: rec.quality,
@@ -280,7 +309,7 @@ export const stopRecording = async (args = {}) => {
   // Headline matches the other commands (`snap  <path>`), so the harness can
   // parse the artifact path from one line.
   return [`record  ${out}`,
-    `size  ${outW}x${outH} · ${frames.length} frame(s) · ${(videoMs / 1000).toFixed(1)}s · ${(statSync(out).size / 1024).toFixed(0)} KB`,
+    `size  ${meta.width}x${meta.height} · ${frames.length} frame(s) · ${(videoMs / 1000).toFixed(1)}s · ${(statSync(out).size / 1024).toFixed(0)} KB`,
     `note  sidecar ${out}.json${cappedGaps ? ` · ${cappedGaps} gap(s) capped at ${maxGap}s` : ''}${keep ? ` · frames kept in ${FRAMES_DIR}` : ''}`]
     .join('\n');
 };

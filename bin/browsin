@@ -18,17 +18,24 @@ if (['--version', '-v'].includes(process.argv[2])) {
   console.log(`browsin ${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}`);
   process.exit(0);
 }
+// A harness calls this after every tool: skip loading the rest.
+if (process.argv[2] === 'remind' && process.argv[3] === '--hook') {
+  const out = (await import('../src/remind.mjs')).cmdRemind({ hook: true });
+  if (out) console.log(out);
+  process.exit(0);
+}
 const c = await import('../src/commands.mjs');
+const remind = async (args) => (await import('../src/remind.mjs')).cmdRemind(args);
 const lease = async (args) => (await import('../src/lease.mjs')).cmdLease(args);
 
 const BOOLEAN = new Set(['full', 'mobile', 'all', 'no-snap', 'no-wait', 'no-background', 'help', 'version', 'landscape',
   'jpeg', 'hard', 'fresh', 'net', 'failed', 'onscreen', 'append', 'enter', 'css-page-size', 'keep-frames', 'json',
-  'trace']);
+  'trace', 'hook']);
 // Flags that take a value. A name in neither set still parses, but is reported:
 // agents passed `js --timeout` for months without a sign that nothing read it.
 const VALUED = new Set(['wait', 'timeout', 'dpr', 'nth', 'clip', 'pad', 'max-height', 'quality', 'html', 'name', 'out',
   'format', 'margin', 'scale', 'mod', 'on', 'by', 'steps', 'limit', 'fail-on', 'settle', 'ignore', 'fps', 'max-seconds',
-  'max-gap', 'width', 'port', 'seconds', 'dir', 'note', 'file', 'count', 'block', 'max']);
+  'max-gap', 'width', 'port', 'seconds', 'dir', 'note', 'file', 'count', 'block', 'max', 'do']);
 const unknown = [];
 // Flags that may repeat; every occurrence is kept, in order.
 const REPEATABLE = new Set(['ignore']);
@@ -71,7 +78,7 @@ const COMMANDS = {
   upload: c.cmdUpload, download: c.cmdDownload, drag: c.cmdDrag, scroll: c.cmdScroll,
   viewport: c.cmdViewport, login: c.cmdLogin, status: c.cmdStatus, doctor: c.cmdDoctor,
   tabs: c.cmdTabs, record: c.cmdRecord, gc: c.cmdGc, down: c.cmdDown,
-  serve: c.cmdServe, perf: c.cmdPerf, lease,
+  serve: c.cmdServe, perf: c.cmdPerf, lease, remind,
 };
 
 const ALIASES = { snaps: 'snapshot', ss: 'snapshot', shot: 'snap', screenshot: 'snap', pic: 'snap',
@@ -109,8 +116,13 @@ manage     viewport [1280x800|iphone|ipad|desktop|wide] [--dpr N] [--mobile]
            login [url] [--note "why"]     visible window to sign in by hand, once; --note shows an
                                   interstitial first, explaining to the user why the window opened
            status · doctor · gc · down [--fresh] [--all]
-record     record start [--name X] [--fps N] [--quality N] [--max-seconds N|0]
-           record status · record stop [-o path.gif|path.mp4] [--max-gap s] [--keep-frames]
+           remind [--hook]        browsers this conversation left open (also said, on stderr, by any
+                                  command after 5 min idle; BROWSIN_REMIND_MIN, 0 = off)
+record     record film [--seconds 3] [--format frames|mp4|gif|mp4,frames] [--do '<js>'] [--clip SEL]
+             [--count 12] [--fps 30] [--width N] [-o path]   the page moving, in real time. frames =
+             one image with the moments and their times (you read images); mp4 for a model that reads video
+           record start [--name X] [--fps N] [--quality N] [--max-seconds N|0]
+           record status · record stop [-o path.gif|.mp4|.jpg] [--format F] [--max-gap s] [--keep-frames]
            record cancel         one frame per visual command; gif|mp4 assembled at stop
 
 Selectors accept CSS, or "text=Entrar" to address an element by what the user
@@ -126,13 +138,13 @@ Flags: --wait '<expr>'  --timeout ms  --dpr N  --nth N  --clip SEL --pad px  --f
 Launch (any command; a running browser started otherwise is relaunched):
        --gpu / --no-gpu  (BROWSIN_GPU=1|0; default on for macOS: ANGLE Metal, else SwiftShader)
        --audio           (BROWSIN_AUDIO=1; muted by default)
-       --keep-awake      this session is never paused nor put to sleep (until down)
+       --keep-awake      this session is never paused nor put to sleep (until down, or 10 min without a command)
 HTTP cache is off for every command (BROWSIN_CACHE=1 keeps it): edits are live on reload.
 
 Never uses your Chrome profile: a throwaway profile in /tmp/browsin, on the headless shell
 (an installed Chrome only as a fallback, which doctor flags).
 Idle sessions rest: the page is paused after BROWSIN_FREEZE_S (60) and resumes on the next command;
-the browser exits after BROWSIN_SLEEP_MIN (20; 5 under memory pressure) and the next command
+the browser exits after BROWSIN_SLEEP_MIN (5), or as soon as the agent that opened it is gone, and the next command
 reopens the URL with its cookies — in-page state is lost. 0 disables either.
 One browser per session (BROWSIN_SESSION, else PI_SESSION_ID, else "default"); sessions
 idle past BROWSIN_TTL_MIN (default 60), and the most idle ones above BROWSIN_MAX_SESSIONS
@@ -237,6 +249,10 @@ try {
   const res = await fn(args);
   const { out, code = 0 } = res && typeof res === 'object' ? res : { out: res };
   if (out) console.log(out);
+  // Inside a lease the stderr belongs to the caller's script.
+  if (!['remind', 'lease', 'down', 'gc'].includes(name) && !process.env.BROWSIN_LEASE) {
+    try { for (const l of (await import('../src/remind.mjs')).remindOthers()) process.stderr.write(`note  ${l}\n`); } catch { /* never fails the command */ }
+  }
   process.exit(code);
 } catch (err) {
   console.error(`browsin ${name}: ${err.message}`);

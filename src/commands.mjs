@@ -9,7 +9,7 @@ import { HEAVY_TIMEOUT_MS, cdpHttp } from './cdp.mjs';
 import { buildLoginNoteHtml, loginGuideLines } from './login-note.mjs';
 import { gc, listSessions } from './gc.mjs';
 import { afterAction, cancelRecording, startRecording, statusRecording, stopRecording } from './recording.mjs';
-import { readState, writeState, findBinary, buildDir, SHOTS, DOWNLOADS, PROFILE, BROWSERS, BASE, ROOT, SESSION, TTL_MIN, MAX_SESSIONS, FREEZE_S, SLEEP_MIN, ensureDirs } from './paths.mjs';
+import { readState, writeState, findBinary, buildDir, SHOTS, DOWNLOADS, PROFILE, BROWSERS, BASE, ROOT, SESSION, TTL_MIN, MAX_SESSIONS, FREEZE_S, SLEEP_MIN, AWAKE_MIN, ensureDirs } from './paths.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1275,7 +1275,7 @@ export const cmdStatus = async () => {
     `bin   ${bin}`,
     `view  ${vp.width}x${vp.height} @${vp.dpr}x`,
     flagsLine(s.pid),
-    `rest  ${s.keepAwake ? 'off (--keep-awake)' : `${s.frozen === true ? 'paused now · ' : s.frozen === 'still' ? 'not drawing now · ' : ''}pause after ${FREEZE_S}s idle · sleep after ${SLEEP_MIN} min`}`,
+    `rest  ${s.keepAwake ? `off (--keep-awake, until ${AWAKE_MIN || TTL_MIN} min without a command)` : `${s.frozen === true ? 'paused now · ' : s.frozen === 'still' ? 'not drawing now · ' : ''}pause after ${FREEZE_S}s idle · sleep after ${SLEEP_MIN} min`}`,
     `prof  ${PROFILE} (cookies persist until --fresh, the idle TTL or the session cap)`,
     doc].join('\n');
 };
@@ -1375,8 +1375,9 @@ export const cmdDown = async (args) => {
 };
 
 /**
- * `browsin record` — daemon-free screen recording. Frames are captured by the
- * ordinary commands themselves (afterAction); this only dispatches the subcommand.
+ * `browsin record` — daemon-free screen recording. `film` holds the command and
+ * films the page moving; between start and stop, frames are captured by the
+ * ordinary commands themselves (afterAction). This only dispatches the subcommand.
  */
 export const cmdRecord = async (args) => {
   const [sub] = args._;
@@ -1384,7 +1385,8 @@ export const cmdRecord = async (args) => {
   if (sub === 'status') return statusRecording();
   if (sub === 'stop') return stopRecording(args);
   if (sub === 'cancel') return cancelRecording() ? 'rec   canceled — frames discarded' : 'rec   nothing to cancel';
-  throw new Error('usage: browsin record <start|status|stop|cancel>');
+  if (sub === 'film') return (await import('./film.mjs')).film(args, { findEl });
+  throw new Error('usage: browsin record <film|start|status|stop|cancel>');
 };
 
 /**

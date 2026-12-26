@@ -58,9 +58,10 @@ browsin wait <ms | 'text=Foo' | '#sel' | '<expr>'> [--timeout ms]   # instead of
 # capture
 browsin snap [--wait '<expr>'] [--clip SEL] [--pad px] [--full] [--jpeg] [--dpr N] [--name X]
 browsin pdf [url] [--format a4|a3|letter] [--landscape] [--css-page-size] [--margin in]
+browsin record film [--seconds 3] [--do '<js>'] [--clip SEL] [--count 12] [--format frames|mp4|gif|mp4,frames] [-o path]
 browsin record start [--name X] [--fps N] [--quality N] [--max-seconds N]
 browsin record status
-browsin record stop [-o out.gif|out.mp4] [--width N] [--max-gap s] [--keep-frames]
+browsin record stop [-o out.gif|out.mp4|out.jpg] [--width N] [--max-gap s] [--keep-frames]
 browsin record cancel
 
 # act
@@ -76,6 +77,7 @@ browsin viewport [1280x800|iphone|ipad|desktop|wide] [--dpr N] [--mobile]
 browsin login [url] [--note "why"]  # visible window, to sign in by hand once;
                                     # with --note, an interstitial explains why first
 browsin status · browsin doctor · browsin gc · browsin down [--fresh|--all]
+browsin remind                   # browsers this conversation left open
 
 # web game (WebGL / Three.js)
 browsin lease [--max 4] -- <command…>   # run a script on a free browser, given back blank
@@ -118,13 +120,15 @@ An open page keeps rendering with nobody looking (a game: up to a whole CPU core
   not `sleep`.
 - **Idle 1 min → paused.** Timers, rAF and rendering stop; DOM and JS state stay. The next command
   resumes it and says so (`note  page was paused…`, on stderr).
-- **Idle 20 min (5 under memory pressure) → asleep.** The browser exits. The next command starts it
+- **Idle 5 min, or the agent that opened it is gone → asleep.** The browser exits. The next command starts it
   again, restores cookies (session ones too) and viewport, and reopens the URL. **In-page state is lost**
   (game progress, a half-filled form, `window.x`, `sessionStorage`, other tabs).
 - Something must keep running or survive while you do other work (a long simulation, a page set up by
-  hand)? `browsin --keep-awake <any command>` once; it holds until `down`. For a short run use
+  hand)? `browsin --keep-awake <any command>` once; it holds until `down` (or 10 min without a command) and costs up to a CPU core all that time, so close it. For a short run use
   `browsin wait '<done expr>' --timeout 300000`: a page under a command is never paused.
 - Done? `browsin down`. It is still the cheapest.
+- `note  browsin: browser "x" is still open…` is a reminder about a browser of this conversation. If you opened it and
+  are done, run the command it gives; if another agent uses it, leave it.
 
 ## Recipes
 
@@ -220,9 +224,25 @@ found (a `--shell-only` install and no Chrome on the machine) — run `scripts/i
 get the headed Chromium. When `login` shows an installed Chrome, it falls back to it, still on
 browsin's profile.
 
+## Watching a movement: `record film`
+
+To judge an animation, a transition or a game action, film it. Do not take a series of `snap`s.
+
+```bash
+browsin record film --do 'document.querySelector("#attack").click()' --seconds 2 --clip canvas
+```
+
+- **Pick the format you can read.** `frames` (default) is one image with 12 moments and the time under each: open it
+  with your image reader. `mp4` is for a model that reads video, or for the user. `--format mp4,frames` gives both.
+- `--do` starts the action, and time zero is that moment. Without it, the film starts at once.
+- To look closer, film less time or raise `--count`; `--clip SEL` drops the rest of the page.
+- `real  N frames filmed · N per second` is what the page drew. If the output says `few frames`, do not judge
+  smoothness from the film; use `browsin perf`.
+- No permission, no window, no process left behind. `frames` does not need ffmpeg.
+
 ## Recording and the context budget
 
-`record` does not film wall-clock time: it captures one keyframe at the start and one at the end of
+`record start`/`stop` does not film wall-clock time: it captures one keyframe at the start and one at the end of
 each visual command. The agent's pause between `click` and `type` does not become video; `--max-gap`
 caps each interval at 1 second by default. The result is a file plus a JSON sidecar, never frames in
 the output. Prefer it when the deliverable is an animated demo. Do not read each JPEG or the GIF back
