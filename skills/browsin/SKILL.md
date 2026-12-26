@@ -78,6 +78,7 @@ browsin login [url] [--note "why"]  # visible window, to sign in by hand once;
 browsin status · browsin doctor · browsin gc · browsin down [--fresh|--all]
 
 # web game (WebGL / Three.js)
+browsin lease [--max 4] -- <command…>   # run a script on a free browser, given back blank
 browsin serve <dir> [--port N] · serve · serve stop    # no-cache static server; down stops it
 browsin perf [url|dir] [--seconds 5] [--trace [-o f.json]]   # fps, frame times, alloc rate, main thread
 browsin --gpu|--no-gpu|--audio <command>     # launch flags; a browser started otherwise is relaunched
@@ -89,6 +90,24 @@ extra time. An unknown flag is reported on stderr (`note  ignored unknown flag �
 
 A selector is **CSS** or **`text=Sign in`** (what the user reads — better than guessing a soup of
 Tailwind classes). Both pierce **shadow DOM** and **same-origin iframes**.
+
+## A script needs a browser: `browsin lease`
+
+```bash
+browsin lease -- node measure.mjs corpo71     # inside, plain `browsin …` commands
+```
+
+**Do not pick the browser; ask for one.** A session name *is* a browser, so a name per task
+(`BROWSIN_SESSION=measure71`, then `measure72`…) leaves one open per task. `lease` runs the command on a free browser of
+this conversation: it reuses an idle one, opens another only when all are busy, and at 4 (`--max N`,
+`BROWSIN_POOL_MAX`) waits for one (`--timeout ms`, default 10 min). Run several in parallel freely.
+
+- The command gets its own `BROWSIN_SESSION`; one you exported is ignored. Its exit code comes back.
+- At the end, even on error, timeout or Ctrl-C, the browser is taken back **blank**: page, viewport, cookies,
+  storage and `--keep-awake` are gone. No `browsin down` needed. So the script must load its own page.
+- Exploring step by step (open, look, click, look)? Do not lease: use plain commands. They share this
+  conversation's session and the page stays as you left it.
+- A script can lease itself; a `lease` inside a `lease` keeps the same browser.
 
 ## Idle sessions rest
 
@@ -301,7 +320,8 @@ BROWSIN_SESSION=qa browsin check localhost:5173/experiments \
 - **One session, one browser.** Inside pi each session and each subagent run gets its own
   (`PI_SESSION_ID`), so parallel agents never fight over the same tab. In Claude Code, each
   conversation (`CLAUDE_CODE_SESSION_ID`). Elsewhere — codex, a shell — the session comes from the
-  terminal tab (`TERM_SESSION_ID`); to separate two flows in the same tab, `BROWSIN_SESSION=name`.
+  terminal tab (`TERM_SESSION_ID`). For scripts and parallel work use `browsin lease`; `BROWSIN_SESSION=name`
+  is only for a second page that must stay open between commands: reuse the name, and `down` it.
   `browsin status` shows yours and the other live ones; `browsin gc` shows and forces the collection.
 - **Commands of the same session are serialised.** A per-session lock keeps two parallel `browsin`
   calls from starting two browsers or reading each other's page — do not count on parallelism

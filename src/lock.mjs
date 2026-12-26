@@ -1,6 +1,6 @@
 import { linkSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT, ensureDirs } from './paths.mjs';
+import { BASE, ROOT, ensureDirs } from './paths.mjs';
 
 /**
  * Per-session, cross-process mutex. browsin is one browser per session, and two
@@ -110,7 +110,20 @@ export const tryAcquireAt = (dir) => {
     if (isAlive(pid)) return null; // live holder — even a foreign one — is an active session
     const grave = join(dir, `.lock-stale-gc-${process.pid}-${Date.now()}`);
     try { renameSync(lockFile, grave); } catch { continue; } // another waiter stole it
+    // Between the read and the rename another waiter may have stolen it and
+    // locked again: then this is a live lock, and it goes back.
+    try {
+      if (Number(readFileSync(grave, 'utf8')) !== pid) { linkSync(grave, lockFile); unlinkSync(grave); return null; }
+    } catch { /* gone */ }
     try { unlinkSync(grave); } catch { /* already reaped */ }
   }
   return null;
+};
+
+/** Where `browsin lease` keeps the lock of a pool slot (see lease.mjs). */
+export const leaseDir = (name) => join(BASE, '.leases', name);
+
+/** True while a live `browsin lease` holds this session. */
+export const leaseHeld = (name) => {
+  try { return isAlive(Number(readFileSync(join(leaseDir(name), '.lock'), 'utf8'))); } catch { return false; }
 };

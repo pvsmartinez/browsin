@@ -51,11 +51,11 @@ browsin down >/dev/null 2>&1
 sess() { local s="$1"; shift; BROWSIN_SESSION="$s" browsin "$@"; }
 pi_sess() { local i="$1"; shift; BROWSIN_DIR= PI_SESSION_ID="$i" browsin "$@"; }
 
-# Seven independent parts, each with its own BROWSIN_DIR: `suite.sh` runs them side by
+# Eight independent parts, each with its own BROWSIN_DIR: `suite.sh` runs them side by
 # side, `suite.sh 4` runs one. Inside a part the order matters.
 if [ -z "${1:-}" ]; then
   LOGS="$(mktemp -d /tmp/suite-logs.XXXXXX)"; CODE=0; PIDS=()
-  for n in 1 2 3 4 5 6 7; do bash "$HERE/suite.sh" $n > "$LOGS/$n" 2>&1 & PIDS+=($!); done
+  for n in 1 2 3 4 5 6 7 8; do bash "$HERE/suite.sh" $n > "$LOGS/$n" 2>&1 & PIDS+=($!); done
   for p in "${PIDS[@]}"; do wait "$p" || CODE=1; done
   cat "$LOGS"/*
   echo; echo "TOTAL: $(cat "$LOGS"/* | grep -c "^  ok ") ok, $(cat "$LOGS"/* | grep -c "^  FAIL ") falhas"
@@ -865,6 +865,8 @@ sleep 2
 REST_OUT=$(sess suite-rest js '[maxGap > 1500, ticks > 0, window.mark = 7].join()' 2>&1)
 t "retomada avisa" 'note  page was paused' echo "$REST_OUT"
 t "o estado da página sobrevive à pausa" '^7$' sess suite-rest js 'window.mark'
+RAF='new Promise(r=>{let n=0;const f=()=>{n++;requestAnimationFrame(f)};f();setTimeout(()=>r([document.visibilityState,n>5,innerWidth+"x"+innerHeight].join(" ")),800)})'
+t "retomada volta a desenhar, no mesmo tamanho" '^visible true 1280x800$' sess suite-rest js "$RAF"
 sess suite-rest wait 'maxGap > 1500' >/dev/null 2>&1
 t "os timers pararam durante a pausa e voltaram" '^true$' sess suite-rest js 'maxGap > 1500'
 t "segunda vez não avisa de novo" '^7$' sess suite-rest js 'window.mark'
@@ -933,6 +935,56 @@ browsin js 1 >/dev/null; browsin snap >/dev/null
 t "comando não redimensiona a página ao entrar e sair" '^\[\]$' browsin js 'JSON.stringify(window.__ev)'
 
 fi # part 7
+
+if part 8; then
+RAF='new Promise(r=>{let n=0;const f=()=>{n++;requestAnimationFrame(f)};f();setTimeout(()=>r([document.visibilityState,n>5,innerWidth+"x"+innerHeight].join(" ")),800)})'
+echo "— lease (o browsin escolhe o navegador) —"
+unset TERM_SESSION_ID; export BROWSIN_POOL=suite
+BX="$HERE/../bin/browsin"; LOG="$BROWSIN_DIR/.lease-log"
+cat > "$BROWSIN_DIR/.job.sh" <<EOF
+"$BX" viewport 390x844 >/dev/null; "$BX" open "$SP/basic.html" --keep-awake >/dev/null
+echo "+ \$BROWSIN_SESSION" >> "$LOG"; echo "largura \$("$BX" js innerWidth)"; sleep \${1:-0}; echo "- \$BROWSIN_SESSION" >> "$LOG"; exit \${2:-0}
+EOF
+job() { browsin lease "${LX[@]}" -- bash "$BROWSIN_DIR/.job.sh" "$@"; }
+LX=(--max 4)
+vivos() { ps -axo command= | grep -- "--user-data-dir=$BROWSIN_DIR/pool-" | grep -vc -e '--type=' -e grep; }
+tx "lease devolve o código do comando" 7 'largura 390' job 0 7
+t "lease devolve a página limpa: viewport e endereço" '1280 about:blank' browsin lease -- "$BX" js 'innerWidth+" "+location.href'
+for n in um dois tres; do BROWSIN_SESSION=$n job >/dev/null; done
+t "nome inventado não abre outro navegador" '^1$' vivos
+t "BROWSIN_LEASE herdado reusa o mesmo" '^pool-[0-9a-f]+-1$' browsin lease -- "$BX" lease -- bash -c 'echo $BROWSIN_SESSION'
+t "lease não come as opções do comando" '^--gpu --audio --max 9$' browsin lease -- echo --gpu --audio --max 9
+tx "lease sem -- ensina o uso" 1 'usage: browsin lease' browsin lease ls
+tx "lease de comando que não existe" 1 'command not found: nao-existe' browsin lease -- nao-existe
+: > "$LOG"; LX=(--max 2)
+for i in 1 2 3 4 5; do job 1 >/dev/null 2>&1 & done; wait
+t "cinco pedidos, teto 2: todos rodam" '^5$' grep -c '^+' "$LOG"
+t "cinco pedidos, teto 2: nunca passam de 2 nem dividem navegador" '^2 0$' awk '$1=="+"{n++; if(u[$2]++)d++; if(n>m)m=n} $1=="-"{n--; u[$2]--} END{print m, d+0}' "$LOG"
+t "cinco pedidos, teto 2: dois navegadores" '^2$' vivos
+LX=(--max 1); job 6 >/dev/null & LP=$!; for _ in $(seq 1 60); do [ "$(tail -1 "$LOG" | cut -c1)" = "+" ] && break; sleep 0.1; done
+tx "todos ocupados: espera e desiste no --timeout" 1 'no browser became free in 500ms' browsin lease --max 1 --timeout 500 -- true
+SLOT="$(tail -1 "$LOG" | cut -c3-)"
+tnot "gc não ceifa navegador emprestado" "reap $SLOT" env BROWSIN_TTL_MIN=0 BROWSIN_MAX_SESSIONS=1 "$BX" gc
+wait $LP
+# Cortado por timeout(1)/Ctrl-C: o sinal vai para o comando e o navegador volta limpo.
+browsin lease --max 1 -- bash "$BROWSIN_DIR/.job.sh" 30 >/dev/null 2>&1 & LP=$!; sleep 2.5
+kill -TERM $(pgrep -P $LP) 2>/dev/null || kill -TERM $LP; wait $LP 2>/dev/null
+t "lease interrompido devolve o navegador limpo" '^about:blank$' browsin lease --max 1 --timeout 8000 -- "$BX" js location.href
+# kill -9 não deixa limpar: o próximo a pegar limpa antes de usar.
+node "$BX" lease --max 1 -- bash "$BROWSIN_DIR/.job.sh" 4 >/dev/null 2>&1 & LP=$!; sleep 2.5; kill -9 $LP; wait $LP 2>/dev/null
+t "lease morto com -9 solta o navegador, e o próximo o limpa" '^about:blank$' browsin lease --max 1 --timeout 8000 -- "$BX" js location.href
+# Pausa automática vale para navegador devolvido, mesmo que o script tenha pedido --keep-awake e morrido.
+node "$BX" lease --max 1 -- bash "$BROWSIN_DIR/.job.sh" 3 >/dev/null 2>&1 & LP=$!; sleep 2.5; kill -9 $LP; wait $LP 2>/dev/null; sleep 2
+t "(preparo) o navegador ficou com keepAwake ligado" '"keepAwake": true' cat "$BROWSIN_DIR/$SLOT/state.json"
+t "--keep-awake não sobrevive ao lease" 'pause pool-' env BROWSIN_FREEZE_S=1 node -e "import('$HERE/../src/rest.mjs').then(async (m) => console.log(await m.restPass({ freezeS: 1, sleepMin: 0 })))"
+t "navegador pausado na fila volta desenhando" '^visible true 1280x800$' browsin lease --max 1 -- bash -c "'$BX' open '$SP/tall.html' >/dev/null; '$BX' js '$RAF'"
+browsin lease --max 1 -- bash -c "'$BX' open '$SP/basic.html' >/dev/null; '$BX' js 'for(;;);' --timeout 300" >/dev/null 2>&1
+t "página travada não estraga o próximo" '^viva$' browsin lease --max 1 -- "$BX" js '"viva"'
+browsin serve "$SP" >/dev/null 2>&1; U="$(browsin serve 2>/dev/null | grep -oE 'http://[^ ]+' | head -1)"
+browsin lease -- bash -c "'$BX' open '${U%/}/basic.html' >/dev/null; '$BX' js 'localStorage.x=1; document.cookie=\"c=1\"; 1'; '$BX' js 'localStorage.x+\" |\"+document.cookie'" > "$BROWSIN_DIR/.gravou" 2>&1
+t "(preparo) o primeiro uso gravou os dois" '1 \|c=1' cat "$BROWSIN_DIR/.gravou"
+t "um uso não deixa cookie nem localStorage para o outro" '^"?undefined \|"?$' browsin lease -- bash -c "'$BX' open '${U%/}/basic.html' >/dev/null; '$BX' js 'localStorage.x+\" |\"+document.cookie'"
+fi # part 8
 
 echo
 echo "RESULTADO: $PASS ok, $FAIL falhas"

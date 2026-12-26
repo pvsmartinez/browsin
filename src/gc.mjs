@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { BASE, SESSION, TTL_MIN, MAX_SESSIONS } from './paths.mjs';
-import { tryAcquireAt } from './lock.mjs';
+import { leaseHeld, tryAcquireAt } from './lock.mjs';
 
 /**
  * Garbage collection for session browsers. There is no daemon — every CLI
@@ -287,7 +287,8 @@ export const gc = async ({ force = false, own = SESSION, ttlMin = TTL_MIN, maxSe
   // `protect` extends the single-`own` exemption to sessions a live command is
   // driving (the janitor passes every session whose lock is held) — a session
   // mid-command must never be judged idle by a collector.
-  const exempt = (s) => s.name === own || protect.includes(s.name);
+  // A leased session belongs to a running command even between two browsin calls.
+  const exempt = (s) => s.name === own || protect.includes(s.name) || leaseHeld(s.name);
   const stale = sessions.filter((s) => !exempt(s) && s.idleMin > ttlMin);
   // A stale session whose browser is still up needs the ps view to be judged.
   const disk = due || stale.some((s) => !s.alive) ? browsersOnDisk() : { byName: new Map(), ok: false };

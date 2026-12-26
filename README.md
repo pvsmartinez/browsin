@@ -311,6 +311,14 @@ janitor e sob o lock da sessão:
 
 `--keep-awake` isenta a sessão até o `down`; janela de `login` e gravação ativa nunca descansam.
 
+**Quem escolhe o navegador é o browsin** (`src/lease.mjs`). Nome de sessão é navegador, então um agente que
+inventava um nome por tarefa abria um por tarefa: uma conversa deixou 12 de pé sem nunca usar mais de 4 juntos.
+`browsin lease -- <comando>` roda o comando num navegador livre da conversa (`pool-<hash>-1…4`): reusa o parado,
+abre outro só com todos ocupados, espera no teto e, terminado o comando (erro, sinal ou não), recolhe o navegador
+em branco, sem cookie, storage nem `--keep-awake`. A vaga é um lock com pid em `.leases/<vaga>/`, fora do diretório
+da sessão, porque `down` e `gc` apagam aquele; `dirty` ao lado diz que o último dono morreu sem limpar, e o próximo
+limpa. Navegador emprestado nunca é ceifado pelo `gc`.
+
 Sessão órfã é memória parada, então `launch` roda um coletor antes de subir.
 Sessão com browser morto é apagada; sessão ociosa há mais de `BROWSIN_TTL_MIN` (default 60 min) é
 derrubada; acima de `BROWSIN_MAX_SESSIONS` (default 8) as mais ociosas são ceifadas. `browsin gc`
@@ -352,6 +360,7 @@ subo é `BROWSIN_ORPHAN_GRACE_S` (default 300s).
 | `BROWSIN_GPU` (1/0) · `BROWSIN_GPU_FLAGS` | GPU (default on no macOS) e as flags exatas quando ligada |
 | `BROWSIN_AUDIO=1` · `BROWSIN_CACHE=1` | som ligado · cache HTTP ligado (default: mudo, sem cache) |
 | `BROWSIN_TTL_MIN` · `BROWSIN_MAX_SESSIONS` | coleta: ociosidade e teto de sessões vivas |
+| `BROWSIN_POOL_MAX` · `BROWSIN_POOL` | `lease`: navegadores por conversa (4) · nome do grupo (default: o id da conversa) |
 | `BROWSIN_JANITOR` (=off desliga) · `BROWSIN_JANITOR_INTERVAL_S` | zelador pós-harness: desliga e intervalo (default 600s) |
 | `BROWSIN_CDP_TIMEOUT_MS` | deadline default de **cada mensagem CDP no WebSocket** (60000; `0` espera para sempre). É o único tier que a variável move: não toca `/json/*` de controle (5s; `tabs close` pede 2s), `snap`/`pdf` (180s), o handshake do WebSocket (10s) nem a espera de evento (`once`, 15s ou o `--timeout` do comando). Estourou, o comando sai 1 em vez de pendurar e segurar o lock da sessão |
 

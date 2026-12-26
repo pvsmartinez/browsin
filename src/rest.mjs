@@ -3,7 +3,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CDP, cdpHttp } from './cdp.mjs';
 import { listSessions, terminateBrowser, sessionProfile } from './gc.mjs';
-import { tryAcquireAt } from './lock.mjs';
+import { leaseHeld, tryAcquireAt } from './lock.mjs';
 import { FREEZE_S, SLEEP_MIN, SLEEP_PRESSURE_MIN, readStateAt, writeStateAt } from './paths.mjs';
 
 /**
@@ -43,7 +43,19 @@ export const freezePages = (port) => eachPage(port, async (cdp) => {
   await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
 });
 
-export const thawPages = (port) => eachPage(port, (cdp) => cdp.send('Page.setWebLifecycleState', { state: 'active' }));
+/**
+ * `active` alone restarts the timers but leaves the page hidden: no rAF, so a
+ * game stays still, and so does every page opened in that tab afterwards. Of
+ * what was tried (bringToFront, activateTarget), only the window going
+ * minimized and back shows it again.
+ */
+export const thawPages = (port) => eachPage(port, async (cdp) => {
+  await cdp.send('Page.setWebLifecycleState', { state: 'active' });
+  const { result } = await cdp.send('Runtime.evaluate', { expression: 'document.visibilityState' });
+  if (result.value !== 'hidden') return;
+  const { windowId } = await cdp.send('Browser.getWindowForTarget');
+  for (const windowState of ['minimized', 'normal']) await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
+});
 
 /** macOS memory pressure: 1 normal, 2 warning, 4 critical. */
 const underPressure = () => {
@@ -86,8 +98,10 @@ export const restPass = async ({ freezeS = FREEZE_S, sleepMin = SLEEP_MIN } = {}
   const actions = [];
   if (!freezeS && !sleepMin) return actions;
   const idleS = (st) => (Date.now() - (st.lastUsed || Date.now())) / 1000;
-  const can = (st) => st.pid && st.port && !st.headed && !st.recording && !st.keepAwake;
-  const live = listSessions().filter((s) => s.alive && can(s.state));
+  // `--keep-awake` in a pool slot is a wish of the lease, and ends with it.
+  const keeps = (s, st) => st.keepAwake && !(s.name.startsWith('pool-') && !leaseHeld(s.name));
+  const can = (s, st) => st.pid && st.port && !st.headed && !st.recording && !keeps(s, st);
+  const live = listSessions().filter((s) => s.alive && can(s, s.state));
   if (!live.length) return actions;
   let sleepS = sleepMin * 60;
   if (sleepS > SLEEP_PRESSURE_MIN * 60 && live.some((s) => idleS(s.state) > SLEEP_PRESSURE_MIN * 60) && underPressure()) {
@@ -101,7 +115,7 @@ export const restPass = async ({ freezeS = FREEZE_S, sleepMin = SLEEP_MIN } = {}
     try {
       // Re-read under the lock: a command may have come and gone meanwhile.
       const st = readStateAt(s.dir);
-      const what = can(st) ? wants(st) : null;
+      const what = can(s, st) ? wants(st) : null;
       if (what === 'sleep' && (await putToSleep(s, st))) actions.push(`sleep ${s.name} (idle ${Math.round(idleS(st) / 60)} min)`);
       else if (what === 'pause') {
         await freezePages(st.port);

@@ -19,6 +19,7 @@ if (['--version', '-v'].includes(process.argv[2])) {
   process.exit(0);
 }
 const c = await import('../src/commands.mjs');
+const lease = async (args) => (await import('../src/lease.mjs')).cmdLease(args);
 
 const BOOLEAN = new Set(['full', 'mobile', 'all', 'no-snap', 'no-wait', 'no-background', 'help', 'version', 'landscape',
   'jpeg', 'hard', 'fresh', 'net', 'failed', 'onscreen', 'append', 'enter', 'css-page-size', 'keep-frames', 'json',
@@ -27,7 +28,7 @@ const BOOLEAN = new Set(['full', 'mobile', 'all', 'no-snap', 'no-wait', 'no-back
 // agents passed `js --timeout` for months without a sign that nothing read it.
 const VALUED = new Set(['wait', 'timeout', 'dpr', 'nth', 'clip', 'pad', 'max-height', 'quality', 'html', 'name', 'out',
   'format', 'margin', 'scale', 'mod', 'on', 'by', 'steps', 'limit', 'fail-on', 'settle', 'ignore', 'fps', 'max-seconds',
-  'max-gap', 'width', 'port', 'seconds', 'dir', 'note', 'file', 'count', 'block']);
+  'max-gap', 'width', 'port', 'seconds', 'dir', 'note', 'file', 'count', 'block', 'max']);
 const unknown = [];
 // Flags that may repeat; every occurrence is kept, in order.
 const REPEATABLE = new Set(['ignore']);
@@ -70,7 +71,7 @@ const COMMANDS = {
   upload: c.cmdUpload, download: c.cmdDownload, drag: c.cmdDrag, scroll: c.cmdScroll,
   viewport: c.cmdViewport, login: c.cmdLogin, status: c.cmdStatus, doctor: c.cmdDoctor,
   tabs: c.cmdTabs, record: c.cmdRecord, gc: c.cmdGc, down: c.cmdDown,
-  serve: c.cmdServe, perf: c.cmdPerf,
+  serve: c.cmdServe, perf: c.cmdPerf, lease,
 };
 
 const ALIASES = { snaps: 'snapshot', ss: 'snapshot', shot: 'snap', screenshot: 'snap', pic: 'snap',
@@ -101,6 +102,9 @@ act        click <sel> · hover <sel> · type <sel> <text> [--enter]
 web game   serve <dir> [--port N] · serve stop     no-cache static server, stopped by down
            (check|open <dir> serve it themselves)
            perf [url|dir] [--seconds 5] [--trace [-o f.json]]   fps/frame-time, alloc rate, main thread
+pool       lease [--max 4] [--timeout ms] -- <command…>   run a script on a free browser of this
+             conversation: reuses an idle one, opens another only when all are busy, waits
+             at the cap, and takes it back blank at the end. Never name a session per task
 manage     viewport [1280x800|iphone|ipad|desktop|wide] [--dpr N] [--mobile]
            login [url] [--note "why"]     visible window to sign in by hand, once; --note shows an
                                   interstitial first, explaining to the user why the window opened
@@ -166,8 +170,9 @@ const suggestCommand = (word) => {
 // Launch flags may come before the command too (`browsin --gpu check …`).
 const LAUNCH = { '--gpu': ['BROWSIN_GPU', '1'], '--no-gpu': ['BROWSIN_GPU', '0'], '--audio': ['BROWSIN_AUDIO', '1'],
   '--keep-awake': ['BROWSIN_KEEP_AWAKE', '1'] };
-const argv = process.argv.slice(2).filter((tok) => {
-  if (!LAUNCH[tok]) return true;
+const dashes = process.argv.indexOf('--'); // what follows belongs to `lease`'s command
+const argv = process.argv.slice(2).filter((tok, i) => {
+  if (!LAUNCH[tok] || (dashes > 0 && i + 2 > dashes)) return true;
   process.env[LAUNCH[tok][0]] = LAUNCH[tok][1];
   return false;
 });
