@@ -1275,7 +1275,7 @@ export const cmdStatus = async () => {
     `bin   ${bin}`,
     `view  ${vp.width}x${vp.height} @${vp.dpr}x`,
     flagsLine(s.pid),
-    `rest  ${s.keepAwake ? 'off (--keep-awake)' : `${s.frozen === true ? 'paused now · ' : ''}pause after ${FREEZE_S}s idle · sleep after ${SLEEP_MIN} min`}`,
+    `rest  ${s.keepAwake ? 'off (--keep-awake)' : `${s.frozen === true ? 'paused now · ' : s.frozen === 'still' ? 'not drawing now · ' : ''}pause after ${FREEZE_S}s idle · sleep after ${SLEEP_MIN} min`}`,
     `prof  ${PROFILE} (cookies persist until --fresh, the idle TTL or the session cap)`,
     doc].join('\n');
 };

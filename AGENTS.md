@@ -50,10 +50,10 @@ mexer** — ela tem os comandos, as receitas e as armadilhas.
   máquina vive carregada. Memória se mede com `footprint`, não RSS.
 - **`lease` escolhe o navegador, não o agente** (`src/lease.mjs`): vagas por conversa, lock com pid em
   `.leases/`, devolução em branco. Estado novo guardado em `state.json` tem que ser zerado em `resetSlot`.
-- **Sessão ociosa descansa** (`src/rest.mjs`): pausa (frozen) e depois sono (browser sai, URL e cookies de
+- **Sessão ociosa descansa** (`src/rest.mjs`): sem desenho (canvas ocupado, 12 s), pausa (frozen) e depois sono (browser sai, URL e cookies de
   sessão guardados). Avisos disso vão para o **stderr** — stdout é do `js`/`text`/`--json`. Um janitor de
   versão antiga é aposentado pelo launch (`.janitor-version`): suba a versão do `package.json` a cada release.
-- **Rode `test/suite.sh` (~310 casos, 8 partes em paralelo; `test/suite.sh 4` roda uma) antes de dar qualquer mudança por pronta.** Ele cobre os
+- **Rode `test/suite.sh` (~320 casos, 8 partes em paralelo; `test/suite.sh 4` roda uma) antes de dar qualquer mudança por pronta.** Ele cobre os
   buracos que já morderam: escala dobrada de `--dpr`, `confirm()` que trava a página, offset de
   coordenada dentro de iframe, download de blob, PDF paginado, e sessões concorrentes (isolamento,
   `gc`, órfão, cap, `down --all`).

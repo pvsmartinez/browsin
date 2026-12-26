@@ -40,7 +40,7 @@ const LOCK_FILE = join(BASE, '.janitor-lock');
 
 const DEFAULT_INTERVAL_S = 10 * 60; // ceiling by design: at most every 10 min
 const MAX_INTERVAL_S = 10 * 60;
-const REST_INTERVAL_S = 15;
+const REST_INTERVAL_S = 5;
 
 /** Which release holds the lock: an old janitor would keep old behaviour alive for days. */
 const VERSION_FILE = join(BASE, '.janitor-version');

@@ -300,9 +300,11 @@ pi, um teste, um run de rascunho) sempre teve. Sessões nomeadas ganham subdiret
 
 Uma página aberta continua renderizando sem ninguém olhando: um jogo parado custa de um terço a um
 core inteiro de CPU e de 300 MB a 1 GB (a maior parte no processo de GPU, que o RSS não mostra — meça
-com `footprint`). Por isso a sessão ociosa **descansa** em dois passos (`src/rest.mjs`), pela mão do
+com `footprint`). Por isso a sessão ociosa **descansa** em três passos (`src/rest.mjs`), pela mão do
 janitor e sob o lock da sessão:
 
+0. **sem desenho** (`BROWSIN_STILL_S`, 12 s): só página com `<canvas>` que está ocupando a thread principal. A
+   janela é minimizada: rAF e render param, timers e rede seguem. Painel carregando dados não é tocado.
 1. **pausa** (`BROWSIN_FREEZE_S`, 60 s): `Page.setWebLifecycleState: frozen`. Timers, rAF e render
    param (CPU → ~0), DOM e estado do JS ficam. O próximo comando retoma e avisa no stderr.
 2. **sono** (`BROWSIN_SLEEP_MIN`, 20 min; 5 sob pressão de memória do macOS): o browser sai. Perfil,
@@ -318,6 +320,13 @@ abre outro só com todos ocupados, espera no teto e, terminado o comando (erro, 
 em branco, sem cookie, storage nem `--keep-awake`. A vaga é um lock com pid em `.leases/<vaga>/`, fora do diretório
 da sessão, porque `down` e `gc` apagam aquele; `dirty` ao lado diz que o último dono morreu sem limpar, e o próximo
 limpa. Navegador emprestado nunca é ceifado pelo `gc`.
+
+**Flags que não ajudam** (medido em 25/12/2026, cena Three.js de ~800 MB, M-series, headless shell 159; `footprint`
+e tempo de CPU da árvore). O Chromium vazio pesa 37 MB; o resto é a página. Não mudaram nada além do ruído, ou
+pioraram: o pacote das ferramentas (`--disable-background-networking`, `--disable-component-update`,
+`--disable-features=…`), `--in-process-gpu`, `--js-flags=--optimize-for-size`, `--force-gpu-mem-available-mb=256` e
+`--disable-site-isolation-trials --renderer-process-limit=1` (este segura 439 MB depois de fechar a aba, contra 80).
+Duas cenas no mesmo browser: 1588 MB contra 1787 em dois, mesma CPU; não paga perder o isolamento.
 
 Sessão órfã é memória parada, então `launch` roda um coletor antes de subir.
 Sessão com browser morto é apagada; sessão ociosa há mais de `BROWSIN_TTL_MIN` (default 60 min) é
@@ -356,7 +365,7 @@ subo é `BROWSIN_ORPHAN_GRACE_S` (default 300s).
 | `BROWSIN_SESSION` | namespace da sessão (default: `PI_SESSION_ID`, senão `CLAUDE_CODE_SESSION_ID`, senão `TERM_SESSION_ID`, senão `default`) |
 | `BROWSIN_DIR` | raiz (default `/tmp/browsin`); sessões nomeadas viram subdiretório, a `default` fica na raiz |
 | `BROWSIN_PORT` | porta fixa (default: o Chrome escolhe uma livre; `state.json` guarda qual) |
-| `BROWSIN_FREEZE_S` · `BROWSIN_SLEEP_MIN` | descanso da sessão ociosa: pausa a página (60) · encerra o browser (20). `0` desliga |
+| `BROWSIN_STILL_S` · `BROWSIN_FREEZE_S` · `BROWSIN_SLEEP_MIN` | descanso da sessão ociosa: para o desenho de canvas (12) · pausa a página (60) · encerra o browser (20). `0` desliga |
 | `BROWSIN_GPU` (1/0) · `BROWSIN_GPU_FLAGS` | GPU (default on no macOS) e as flags exatas quando ligada |
 | `BROWSIN_AUDIO=1` · `BROWSIN_CACHE=1` | som ligado · cache HTTP ligado (default: mudo, sem cache) |
 | `BROWSIN_TTL_MIN` · `BROWSIN_MAX_SESSIONS` | coleta: ociosidade e teto de sessões vivas |

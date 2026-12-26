@@ -61,6 +61,8 @@ const numEnv = (name, fallback) => {
   return raw === undefined || raw === '' || !Number.isFinite(n) || n < 0 ? fallback : n;
 };
 // 60 s: in 3000 real `browsin … sleep N … browsin` calls, no agent waited longer than that.
+// 12 s: 73% of the real gaps between two commands are over 10 s, and a 3D scene draws 60 fps through them.
+export const STILL_S = numEnv('BROWSIN_STILL_S', 12);
 export const FREEZE_S = numEnv('BROWSIN_FREEZE_S', 60);
 export const SLEEP_MIN = numEnv('BROWSIN_SLEEP_MIN', 20);
 export const SLEEP_PRESSURE_MIN = 5;

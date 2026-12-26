@@ -4,14 +4,18 @@ import { join } from 'node:path';
 import { CDP, cdpHttp } from './cdp.mjs';
 import { listSessions, terminateBrowser, sessionProfile } from './gc.mjs';
 import { leaseHeld, tryAcquireAt } from './lock.mjs';
-import { FREEZE_S, SLEEP_MIN, SLEEP_PRESSURE_MIN, readStateAt, writeStateAt } from './paths.mjs';
+import { FREEZE_S, SLEEP_MIN, SLEEP_PRESSURE_MIN, STILL_S, readStateAt, writeStateAt } from './paths.mjs';
 
 /**
  * What an idle browser costs. A page left open keeps rendering with nobody
  * looking: one game page burns a third to a whole CPU core and holds
  * 300 MB–1 GB, most of it in the GPU process, and agents leave a dozen of them
- * between commands. The janitor calls `restPass` to take that back in two steps:
+ * between commands. The janitor calls `restPass` to take that back in three steps:
  *
+ *  0. still  (idle > STILL_S, and only a page with a canvas that is keeping the
+ *     main thread busy) — the window is minimized: rAF and rendering stop,
+ *     timers and requests go on. A dashboard an agent gives 30 s to load its
+ *     data is not touched; a game nobody is looking at stops costing.
  *  1. pause  (idle > FREEZE_S) — the page is frozen (`Page.setWebLifecycleState`):
  *     timers and rAF stop, the document and its JS state stay as they were.
  *     It outlives the CDP connection, and the next command resumes it.
@@ -49,6 +53,28 @@ export const freezePages = (port) => eachPage(port, async (cdp) => {
  * what was tried (bringToFront, activateTarget), only the window going
  * minimized and back shows it again.
  */
+/** Share of the main thread the page used over a short sample, 0 to 1. */
+const busy = async (cdp) => {
+  const task = async () => (await cdp.send('Performance.getMetrics')).metrics.find((m) => m.name === 'TaskDuration').value;
+  await cdp.send('Performance.enable');
+  const [t0, d0] = [performance.now(), await task()];
+  await new Promise((r) => setTimeout(r, 400));
+  return ((await task()) - d0) / ((performance.now() - t0) / 1000);
+};
+
+/** Stops the drawing of pages that draw for nobody. True when it stopped one. */
+const stillPages = async (port) => {
+  let any = false;
+  await eachPage(port, async (cdp) => {
+    const { result } = await cdp.send('Runtime.evaluate', { expression: "document.visibilityState === 'visible' && !!document.querySelector('canvas')" });
+    if (!result.value || (await busy(cdp)) < 0.05) return;
+    const { windowId } = await cdp.send('Browser.getWindowForTarget');
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+    any = true;
+  });
+  return any;
+};
+
 export const thawPages = (port) => eachPage(port, async (cdp) => {
   await cdp.send('Page.setWebLifecycleState', { state: 'active' });
   const { result } = await cdp.send('Runtime.evaluate', { expression: 'document.visibilityState' });
@@ -94,9 +120,9 @@ export const takeSleepCookies = (dir) => {
 };
 
 /** One round over the live sessions. Returns what it did, for the janitor's log. */
-export const restPass = async ({ freezeS = FREEZE_S, sleepMin = SLEEP_MIN } = {}) => {
+export const restPass = async ({ stillS = STILL_S, freezeS = FREEZE_S, sleepMin = SLEEP_MIN } = {}) => {
   const actions = [];
-  if (!freezeS && !sleepMin) return actions;
+  if (!stillS && !freezeS && !sleepMin) return actions;
   const idleS = (st) => (Date.now() - (st.lastUsed || Date.now())) / 1000;
   // `--keep-awake` in a pool slot is a wish of the lease, and ends with it.
   const keeps = (s, st) => st.keepAwake && !(s.name.startsWith('pool-') && !leaseHeld(s.name));
@@ -108,7 +134,8 @@ export const restPass = async ({ freezeS = FREEZE_S, sleepMin = SLEEP_MIN } = {}
     sleepS = SLEEP_PRESSURE_MIN * 60;
   }
   for (const s of live) {
-    const wants = (st) => (sleepS && idleS(st) > sleepS ? 'sleep' : freezeS && !st.frozen && idleS(st) > freezeS ? 'pause' : null);
+    const wants = (st) => (sleepS && idleS(st) > sleepS ? 'sleep' : freezeS && (!st.frozen || st.frozen === 'still') && idleS(st) > freezeS ? 'pause'
+      : stillS && !st.frozen && st.stillSeen !== st.lastUsed && idleS(st) > stillS ? 'still' : null);
     if (!wants(s.state)) continue;
     const release = tryAcquireAt(s.dir);
     if (!release) continue; // a command is driving it
@@ -117,7 +144,11 @@ export const restPass = async ({ freezeS = FREEZE_S, sleepMin = SLEEP_MIN } = {}
       const st = readStateAt(s.dir);
       const what = can(s, st) ? wants(st) : null;
       if (what === 'sleep' && (await putToSleep(s, st))) actions.push(`sleep ${s.name} (idle ${Math.round(idleS(st) / 60)} min)`);
-      else if (what === 'pause') {
+      else if (what === 'still') { // looked at once per idle spell
+        const stopped = await stillPages(st.port);
+        writeStateAt(s.dir, { stillSeen: st.lastUsed, ...(stopped ? { frozen: 'still' } : {}) });
+        if (stopped) actions.push(`still ${s.name} (idle ${Math.round(idleS(st))}s)`);
+      } else if (what === 'pause') {
         await freezePages(st.port);
         writeStateAt(s.dir, { frozen: true });
         actions.push(`pause ${s.name} (idle ${Math.round(idleS(st))}s)`);

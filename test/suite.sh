@@ -870,6 +870,22 @@ t "retomada volta a desenhar, no mesmo tamanho" '^visible true 1280x800$' sess s
 sess suite-rest wait 'maxGap > 1500' >/dev/null 2>&1
 t "os timers pararam durante a pausa e voltaram" '^true$' sess suite-rest js 'maxGap > 1500'
 t "segunda vez não avisa de novo" '^7$' sess suite-rest js 'window.mark'
+# Degrau antes da pausa: só o desenho de quem tem canvas e está ocupado; timers seguem.
+SR="BROWSIN_STILL_S=5 BROWSIN_FREEZE_S=600 BROWSIN_SLEEP_MIN=0"
+sess suite-rest js 'const f=()=>{const t=performance.now();while(performance.now()-t<6);window.q=(window.q||0)+1;requestAnimationFrame(f)};f();setInterval(()=>window.tt=(window.tt||0)+1,50);1' >/dev/null
+idle_for suite-rest 30; rest_pass $SR
+tnot "ocupada mas sem canvas (painel): não mexe" '"frozen":"still"' state_of suite-rest
+sess suite-rest js 'document.body.append(document.createElement("canvas"));1' >/dev/null
+idle_for suite-rest 30; rest_pass $SR
+t "canvas ocupado e ocioso: para de desenhar" '"frozen":"still"' state_of suite-rest
+sess suite-rest js 'window.q0=q;window.t0=tt;1' >/dev/null 2>&1; idle_for suite-rest 30; rest_pass $SR; sleep 0.5
+QP="$(node -e "import('$HERE/../src/cdp.mjs').then(async({CDP,cdpHttp})=>{const p=JSON.parse(require('fs').readFileSync('$BROWSIN_DIR/suite-rest/state.json')).port,t=(await cdpHttp(p,'/json/list'))[0],c=await CDP.attach(t.webSocketDebuggerUrl),e=async()=>(await c.send('Runtime.evaluate',{expression:'[q,tt]',returnByValue:true})).result.value,a=await e();await new Promise(r=>setTimeout(r,1000));const b=await e();console.log('quadros '+(b[0]-a[0]>2)+' timers '+(b[1]-a[1]>5));process.exit()})" 2>&1)"
+t "sem desenhar, os timers continuam" '^quadros false timers true$' echo "$QP"
+t "a volta avisa e desenha" '^note  page stopped drawing' sess suite-rest js 1
+t "e fica visível de novo" '^visible true 1280x800$' sess suite-rest js "$RAF"
+idle_for suite-rest 30; rest_pass $SR; idle_for suite-rest 90; rest_pass BROWSIN_FREEZE_S=60 BROWSIN_SLEEP_MIN=0
+t "depois do degrau ainda vem a pausa" '"frozen":true' state_of suite-rest
+t "da pausa também volta desenhando" '^visible true 1280x800$' sess suite-rest js "$RAF"
 sess suite-rest --keep-awake js 1 >/dev/null; idle_for suite-rest 9000
 rest_pass BROWSIN_FREEZE_S=10 BROWSIN_SLEEP_MIN=10 BROWSIN_TTL_MIN=600
 tnot "--keep-awake não é pausada nem dorme" '"frozen":true|"asleep"' state_of suite-rest

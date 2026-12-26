@@ -113,6 +113,9 @@ this conversation: it reuses an idle one, opens another only when all are busy, 
 
 An open page keeps rendering with nobody looking (a game: up to a whole CPU core, 300 MB–1 GB). So:
 
+- **Idle 12 s, page with a busy canvas → stops drawing.** rAF stands still; timers and requests go on. The next
+  command resumes it (`note  page stopped drawing…`). To let an animation or a game run, use `browsin wait <ms>`,
+  not `sleep`.
 - **Idle 1 min → paused.** Timers, rAF and rendering stop; DOM and JS state stay. The next command
   resumes it and says so (`note  page was paused…`, on stderr).
 - **Idle 20 min (5 under memory pressure) → asleep.** The browser exits. The next command starts it

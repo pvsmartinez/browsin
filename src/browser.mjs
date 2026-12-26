@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { CDP, cdpHttp } from './cdp.mjs';
 import { COLLECTOR } from './collector.mjs';
 import { QUERY } from './query.mjs';
-import { ensureDirs, findBinary, readState, writeState, FREEZE_S, PORT, PROFILE, ROOT, STATE_FILE, SESSION } from './paths.mjs';
+import { ensureDirs, findBinary, readState, writeState, FREEZE_S, STILL_S, PORT, PROFILE, ROOT, STATE_FILE, SESSION } from './paths.mjs';
 import { gc, gcDue, isAlive, listSessions } from './gc.mjs';
 import { acquireSessionLock } from './lock.mjs';
 import { spawnJanitor } from './janitor.mjs';
@@ -312,6 +312,7 @@ const attachPage = async (port) => {
   if (frozen) {
     await thawPages(port).catch(() => {});
     writeState({ frozen: false });
+    if (frozen === 'still') note(`page stopped drawing after ${STILL_S}s idle, now resumed (rAF stood still, timers went on) — --keep-awake prevents it`);
     if (frozen === true) note(`page was paused after ${FREEZE_S}s idle, now resumed (timers and rAF stood still) — --keep-awake prevents it`);
   }
   const target = await pageTarget(port);
